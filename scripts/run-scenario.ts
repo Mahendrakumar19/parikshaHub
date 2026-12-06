@@ -11,6 +11,7 @@ const SCORING_URL = process.env.SCORING_URL ?? "http://localhost:3006";
 const RESULTS_URL = process.env.RESULTS_URL ?? "http://localhost:3007";
 const VENDOR_SIM_URL = process.env.VENDOR_SIM_URL ?? "http://localhost:3008";
 const NOTIFICATIONS_URL = process.env.NOTIFICATIONS_URL ?? "http://localhost:3009";
+const DEPT_SIM_URL = process.env.DEPT_SIM_URL ?? "http://localhost:3010";
 const DATABASE_URL = process.env.DATABASE_URL ?? "postgres://parikshahub:parikshahub@localhost:5432/parikshahub";
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
 
@@ -53,6 +54,7 @@ async function checkHealth(skipScoring = false) {
     ["results", `${RESULTS_URL}/health`],
     ["notification-vendors-sim", `${VENDOR_SIM_URL}/health`],
     ["notifications", `${NOTIFICATIONS_URL}/health`],
+    ["department-webhook-sim", `${DEPT_SIM_URL}/health`],
   ];
   if (!skipScoring) targets.push(["scoring", `${SCORING_URL}/health`]);
 
@@ -78,6 +80,11 @@ async function waitUntil(fn: () => Promise<boolean>, timeoutMs = 20000, interval
 async function resetDb(pool: pg.Pool, redis: Redis) {
   await pool.query(`
     TRUNCATE TABLE
+      merit_list,
+      department_deliveries,
+      departments,
+      attendance,
+      manual_review_sheets,
       dlq_alerts,
       published_results,
       revoked_qr_tokens,
@@ -721,6 +728,301 @@ async function runScenario16(pool: pg.Pool, seed: number) {
   console.log(`Scenario 16 PASSED (seed=${seed}): corrupt sheet moved to DLQ + operator alerted; 2 valid sheets behind it scored cleanly.`);
 }
 
+async function runScenario6(pool: pg.Pool, seed: number) {
+  const centres = [{ id: "C1", district: "D1", seats: 50, groundFloor: true }];
+  const applicants = Array.from({ length: 40 }, (_, i) => ({
+    id: `S6-${seed}-${i + 1}`,
+    applicationTime: i + 1,
+    districtPrefs: ["D1"],
+    needsGroundFloor: false,
+  }));
+
+  await reqJson(`${ALLOCATION_URL}/allocations/run`, {
+    method: "POST",
+    body: JSON.stringify({ centres, applicants }),
+  });
+  await reqJson(`${ALLOCATION_URL}/admit-cards/generate`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+
+  // Hammer status endpoint concurrently while generation runs
+  const responses = await Promise.all(
+    applicants.slice(0, 25).map(a => reqJson(`${ALLOCATION_URL}/admit-cards/${a.id}`))
+  );
+  for (const r of responses) {
+    assert.equal(r.status, 200);
+    assert.ok(r.data.status === "PENDING" || r.data.status === "READY");
+    assert.ok(r.data.batchProgress.totalJobs === 40);
+  }
+
+  await waitUntil(async () => {
+    const prog = await reqJson(`${ALLOCATION_URL}/admit-cards/progress`);
+    return prog.data.doneJobs === 40;
+  }, 20000);
+
+  console.log(`Scenario 6 PASSED (seed=${seed}): 25 concurrent status checks succeeded during bulk run; all 40 cards finished.`);
+}
+
+async function runScenario8(pool: pg.Pool, seed: number) {
+  await reqJson(`${SCORING_URL}/answer-keys`, {
+    method: "POST",
+    body: JSON.stringify({ keyVersion: 1, keyData: { Q1: ["A"], Q2: ["B"] } }),
+  });
+
+  const sheets = [
+    { sheetId: `S8-${seed}-R1`, applicantId: `C8-${seed}-1`, answers: { Q1: "A", Q2: "B" } },
+    { sheetId: `S8-${seed}-R2`, applicantId: `C8-${seed}-2`, answers: { Q1: "A", Q2: "X" } },
+    { sheetId: `S8-${seed}-U1`, applicantId: `C8-${seed}-3`, unreadable: true, answers: {} },
+    { sheetId: `S8-${seed}-U2`, applicantId: `C8-${seed}-4`, unreadable: true, answers: {} },
+  ];
+
+  await reqJson(`${SCAN_HUB_SIM_URL}/control`, { method: "POST", body: JSON.stringify({ reset: true }) });
+  await reqJson(`${SCAN_HUB_SIM_URL}/hub/upload`, {
+    method: "POST",
+    body: JSON.stringify({ uploadId: `U8-${seed}`, sheets, chunkSize: 512 }),
+  });
+
+  // Readable sheets score without waiting for manual review
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM marks`);
+    return Number(rows[0].c) === 2;
+  });
+
+  const rq = await reqJson(`${SCORING_URL}/review-queue`);
+  assert.equal(rq.data.items.length, 2);
+
+  // Publish must wait while manual review items are pending (409)
+  const blockedPub = await reqJson(`${SCORING_URL}/exam/publish`, {
+    method: "POST",
+    body: JSON.stringify({ publishAt: new Date(Date.now() - 1000).toISOString() }),
+  });
+  assert.equal(blockedPub.status, 409);
+
+  // Resolve both manual review sheets -> scoring completes and publish succeeds
+  await reqJson(`${SCORING_URL}/review-queue/S8-${seed}-U1/resolve`, {
+    method: "POST",
+    body: JSON.stringify({ answers: { Q1: "A", Q2: "B" } }),
+  });
+  await reqJson(`${SCORING_URL}/review-queue/S8-${seed}-U2/resolve`, {
+    method: "POST",
+    body: JSON.stringify({ answers: { Q1: "B", Q2: "B" } }),
+  });
+
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM marks`);
+    return Number(rows[0].c) === 4;
+  });
+
+  const okPub = await reqJson(`${SCORING_URL}/exam/publish`, {
+    method: "POST",
+    body: JSON.stringify({ publishAt: new Date(Date.now() - 1000).toISOString() }),
+  });
+  assert.equal(okPub.status, 200);
+
+  console.log(`Scenario 8 PASSED (seed=${seed}): readable sheets scored immediately, publish blocked (409) until 2 review sheets resolved, then all 4 scored & published.`);
+}
+
+async function runScenario14(pool: pg.Pool, seed: number) {
+  await reqJson(`${DEPT_SIM_URL}/control`, { method: "POST", body: JSON.stringify({ reset: true }) });
+  await reqJson(`${DEPT_SIM_URL}/control`, { method: "POST", body: JSON.stringify({ deptId: "DEPT-A", down: false, secret: "sec-a" }) });
+  await reqJson(`${DEPT_SIM_URL}/control`, { method: "POST", body: JSON.stringify({ deptId: "DEPT-B", down: true, secret: "sec-b" }) });
+
+  await reqJson(`${SCORING_URL}/departments`, {
+    method: "POST",
+    body: JSON.stringify({ deptId: "DEPT-A", name: "Revenue", webhookUrl: `${DEPT_SIM_URL}/webhook/DEPT-A`, secret: "sec-a" }),
+  });
+  await reqJson(`${SCORING_URL}/departments`, {
+    method: "POST",
+    body: JSON.stringify({ deptId: "DEPT-B", name: "Police", webhookUrl: `${DEPT_SIM_URL}/webhook/DEPT-B`, secret: "sec-b" }),
+  });
+
+  await reqJson(`${SCORING_URL}/answer-keys`, {
+    method: "POST",
+    body: JSON.stringify({ keyVersion: 1, keyData: { Q1: ["A"], Q2: ["B"] } }),
+  });
+  const sheets = [
+    { sheetId: `S14-${seed}-1`, applicantId: `C14-${seed}-1`, shiftId: "SHIFT-1", answers: { Q1: "A", Q2: "B" } },
+    { sheetId: `S14-${seed}-2`, applicantId: `C14-${seed}-2`, shiftId: "SHIFT-2", answers: { Q1: "A", Q2: "X" } },
+  ];
+  await reqJson(`${SCAN_HUB_SIM_URL}/control`, { method: "POST", body: JSON.stringify({ reset: true }) });
+  await reqJson(`${SCAN_HUB_SIM_URL}/hub/upload`, {
+    method: "POST",
+    body: JSON.stringify({ uploadId: `U14-${seed}`, sheets, chunkSize: 512 }),
+  });
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM marks WHERE revision = 1`);
+    return Number(rows[0].c) === 2;
+  });
+
+  const fix = await reqJson(`${SCORING_URL}/scoring/fix-normalisation`, {
+    method: "POST",
+    body: JSON.stringify({ shiftId: "SHIFT-1", adjustment: 3.5, reason: "Shift-1 SD correction" }),
+  });
+  assert.equal(fix.status, 200);
+  assert.equal(fix.data.revision, 2);
+
+  // Wait for DEPT-A delivery while DEPT-B fails (503)
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM department_deliveries WHERE dept_id = 'DEPT-A' AND status = 'DELIVERED'`);
+    return Number(rows[0].c) === 1;
+  });
+
+  // Bring DEPT-B back up and retry pending deliveries
+  await reqJson(`${DEPT_SIM_URL}/control`, { method: "POST", body: JSON.stringify({ deptId: "DEPT-B", down: false }) });
+  await reqJson(`${SCORING_URL}/departments/deliver-pending`, { method: "POST" });
+
+  const ctrl = await reqJson(`${DEPT_SIM_URL}/control`);
+  assert.equal(ctrl.data.deliveries.length, 2);
+  assert.ok(ctrl.data.deliveries.every((d: any) => d.verified === true));
+
+  console.log(`Scenario 14 PASSED (seed=${seed}): shift-1 corrected (rev 2), DEPT-A verified immediately, offline DEPT-B caught up on recovery.`);
+}
+
+async function runScenario15(pool: pg.Pool, seed: number) {
+  await reqJson(`${SCORING_URL}/answer-keys`, {
+    method: "POST",
+    body: JSON.stringify({ keyVersion: 1, keyData: { Q1: ["A"], Q2: ["B"] } }),
+  });
+
+  const batch1 = [
+    { sheetId: `S15-${seed}-ABS1`, applicantId: `C15-${seed}-ABS1`, answers: { Q1: "A", Q2: "B" } },
+    { sheetId: `S15-${seed}-PRES`, applicantId: `C15-${seed}-PRES`, answers: { Q1: "A", Q2: "B" } },
+  ];
+  await reqJson(`${SCAN_HUB_SIM_URL}/control`, { method: "POST", body: JSON.stringify({ reset: true }) });
+  await reqJson(`${SCAN_HUB_SIM_URL}/hub/upload`, {
+    method: "POST",
+    body: JSON.stringify({ uploadId: `U15A-${seed}`, sheets: batch1, chunkSize: 512 }),
+  });
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM marks`);
+    return Number(rows[0].c) === 2;
+  });
+
+  // Late offline attendance arrives marking ABS1 and ABS2 absent
+  await reqJson(`${SCORING_URL}/attendance`, {
+    method: "POST",
+    body: JSON.stringify({
+      records: [
+        { applicantId: `C15-${seed}-ABS1`, centreId: "C1", status: "ABSENT" },
+        { applicantId: `C15-${seed}-ABS2`, centreId: "C1", status: "ABSENT" },
+        { applicantId: `C15-${seed}-PRES`, centreId: "C1", status: "PRESENT" },
+      ],
+    }),
+  });
+
+  // Upload ABS2 after attendance -> must be flagged and NOT scored
+  await reqJson(`${SCAN_HUB_SIM_URL}/hub/upload`, {
+    method: "POST",
+    body: JSON.stringify({
+      uploadId: `U15B-${seed}`,
+      sheets: [{ sheetId: `S15-${seed}-ABS2`, applicantId: `C15-${seed}-ABS2`, answers: { Q1: "A", Q2: "B" } }],
+      chunkSize: 512,
+    }),
+  });
+  await new Promise(r => setTimeout(r, 600));
+
+  const abs2Marks = await pool.query(`SELECT * FROM marks WHERE sheet_id = $1`, [`S15-${seed}-ABS2`]);
+  assert.equal(abs2Marks.rows.length, 0, "ABSENT candidate uploaded after attendance must not be scored");
+
+  const flagged = await pool.query(`SELECT sheet_id FROM sheets WHERE flagged_reason = 'ABSENT_CONFLICT' ORDER BY sheet_id`);
+  assert.equal(flagged.rows.length, 2);
+
+  await reqJson(`${SCORING_URL}/exam/publish`, { method: "POST", body: JSON.stringify({ publishAt: new Date(Date.now() - 1000).toISOString() }) });
+  const abs1Res = await reqJson(`${RESULTS_URL}/results/C15-${seed}-ABS1`);
+  assert.equal(abs1Res.status, 404, "ABSENT candidate must not remain in published results");
+  const presRes = await reqJson(`${RESULTS_URL}/results/C15-${seed}-PRES`);
+  assert.equal(presRes.status, 200);
+
+  console.log(`Scenario 15 PASSED (seed=${seed}): late ABSENT attendance flagged ABS1 & withdrew result, blocked scoring ABS2, kept PRES published.`);
+}
+
+async function runScenario17(pool: pg.Pool, seed: number) {
+  await reqJson(`${SCORING_URL}/answer-keys`, {
+    method: "POST",
+    body: JSON.stringify({ keyVersion: 1, keyData: { Q1: ["A"], Q2: ["B"] } }),
+  });
+
+  await pool.query(
+    `INSERT INTO sheets (sheet_id, applicant_id, answers) VALUES
+       ($1, $2, '{"Q1":"A","Q2":"B"}'::jsonb),
+       ($3, $4, '{"Q1":"A","Q2":"X"}'::jsonb)`,
+    [`S17-${seed}-V1`, `C17-${seed}-1`, `S17-${seed}-V2`, `C17-${seed}-2`]
+  );
+
+  // Emit both v1 and v2 event shapes onto stream:scoring side-by-side
+  await reqJson(`${SCORING_URL}/scoring/emit-event`, {
+    method: "POST",
+    body: JSON.stringify({ version: 1, payload: { sheetId: `S17-${seed}-V1`, applicantId: `C17-${seed}-1` } }),
+  });
+  await reqJson(`${SCORING_URL}/scoring/emit-event`, {
+    method: "POST",
+    body: JSON.stringify({ version: 2, payload: { sheet: { id: `S17-${seed}-V2`, candidateId: `C17-${seed}-2` }, flags: { corrupt: false } } }),
+  });
+
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM marks`);
+    return Number(rows[0].c) === 2;
+  });
+
+  console.log(`Scenario 17 PASSED (seed=${seed}): v1 and v2 SheetScoreRequested event shapes processed side-by-side.`);
+}
+
+async function runScenario18(pool: pg.Pool, seed: number) {
+  await reqJson(`${ALLOCATION_URL}/applicants`, {
+    method: "POST",
+    body: JSON.stringify({
+      applicants: [
+        { id: `M18-${seed}-1`, applicationTime: 1, districtPrefs: ["D1"], needsGroundFloor: false, dob: "1996-05-01" },
+        { id: `M18-${seed}-2`, applicationTime: 2, districtPrefs: ["D1"], needsGroundFloor: false, dob: "1997-05-01" },
+        { id: `M18-${seed}-3`, applicationTime: 3, districtPrefs: ["D1"], needsGroundFloor: false, dob: "1995-01-01" },
+        { id: `M18-${seed}-4`, applicationTime: 4, districtPrefs: ["D1"], needsGroundFloor: false, dob: "1999-01-01" },
+      ],
+    }),
+  });
+  await reqJson(`${SCORING_URL}/answer-keys`, {
+    method: "POST",
+    body: JSON.stringify({ keyVersion: 1, keyData: { Q1: ["A"], Q2: ["B"], Q3: ["C"], Q4: ["D"] } }),
+  });
+
+  // M18-1 & M18-2 tie on raw=2.75? Let's make M18-2 have fewer wrong answers, and M18-3 & M18-4 exact tie except DOB!
+  const sheets = [
+    { sheetId: `S18-${seed}-1`, applicantId: `M18-${seed}-1`, answers: { Q1: "A", Q2: "X", Q3: "X", Q4: "X" } }, // raw=0.25, wrong=3
+    { sheetId: `S18-${seed}-2`, applicantId: `M18-${seed}-2`, answers: { Q1: "A", Q2: "B", Q3: "C", Q4: "D" } }, // raw=4, wrong=0
+    { sheetId: `S18-${seed}-3`, applicantId: `M18-${seed}-3`, answers: { Q1: "A", Q2: "B", Q3: "X", Q4: "" } },  // raw=1.75, wrong=1, dob=1995
+    { sheetId: `S18-${seed}-4`, applicantId: `M18-${seed}-4`, answers: { Q1: "A", Q2: "B", Q3: "X", Q4: "" } },  // raw=1.75, wrong=1, dob=1999
+  ];
+  await reqJson(`${SCAN_HUB_SIM_URL}/control`, { method: "POST", body: JSON.stringify({ reset: true }) });
+  await reqJson(`${SCAN_HUB_SIM_URL}/hub/upload`, {
+    method: "POST",
+    body: JSON.stringify({ uploadId: `U18-${seed}`, sheets, chunkSize: 512 }),
+  });
+
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM marks`);
+    return Number(rows[0].c) === 4;
+  });
+
+  const firstBuild = await reqJson(`${SCORING_URL}/merit/rebuild`, { method: "POST" });
+  assert.equal(firstBuild.data.count, 4);
+  // Check tie-breaker order: M18-2 (#1), M18-3 (#2, earlier DOB 1995), M18-4 (#3, 1999), M18-1 (#4)
+  assert.deepEqual(
+    firstBuild.data.merit.map((m: any) => m.applicantId),
+    [`M18-${seed}-2`, `M18-${seed}-3`, `M18-${seed}-4`, `M18-${seed}-1`]
+  );
+
+  // Delete merit list and verify empty
+  await reqJson(`${SCORING_URL}/merit`, { method: "DELETE" });
+  const emptyMerit = await reqJson(`${SCORING_URL}/merit`);
+  assert.equal(emptyMerit.data.merit.length, 0);
+
+  // Rebuild from history and assert exact match
+  const rebuilt = await reqJson(`${SCORING_URL}/merit/rebuild`, { method: "POST" });
+  assert.deepEqual(rebuilt.data.merit, firstBuild.data.merit);
+
+  console.log(`Scenario 18 PASSED (seed=${seed}): merit list deleted, rebuilt from history identically with exact tie-breakers.`);
+}
+
 async function main() {
   const arg = process.argv[2] ?? "all";
   const seedArg = Number(process.argv[3] ?? "42");
@@ -737,19 +1039,25 @@ async function main() {
     3: runScenario3,
     4: runScenario4,
     5: runScenario5,
+    6: runScenario6,
     7: runScenario7,
+    8: runScenario8,
     9: runScenario9,
     10: runScenario10,
     11: runScenario11,
     12: runScenario12,
     13: runScenario13,
+    14: runScenario14,
+    15: runScenario15,
     16: runScenario16,
+    17: runScenario17,
+    18: runScenario18,
   };
 
   try {
     const scenarios =
       arg === "all"
-        ? [1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 16]
+        ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         : [Number(arg)];
     for (const s of scenarios) {
       const fn = handlers[s];
