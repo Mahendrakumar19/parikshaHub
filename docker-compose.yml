@@ -1,0 +1,17 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: parikshahub
+      POSTGRES_PASSWORD: parikshahub
+      POSTGRES_DB: parikshahub
+    ports: ["5432:5432"]
+  redis:
+    image: redis:7
+    ports: ["6379:6379"]
+  payments:
+    build: ./services/payments
+    ports: ["3001:3001"]
+  allocation:
+    build: ./services/allocation
+    ports: ["3002:3002"]
