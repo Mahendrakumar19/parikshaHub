@@ -1,13 +1,13 @@
 openapi: 3.0.3
 info:
   title: ParikshaHub API
-  version: 0.2.0
+  version: 0.3.0
   description: >
-    HTTP APIs for ParikshaHub services, workers, and fault-injection simulators.
-    All endpoints accept and propagate the `x-request-id` trace header.
+    HTTP APIs for ParikshaHub services, workers, read model, and fault-injection simulators.
+    All endpoints accept and propagate `x-request-id`.
 servers:
   - url: http://localhost:3001
-    description: Payments service
+    description: Payments & Objections service
   - url: http://localhost:3002
     description: Allocation & Admit Card service
   - url: http://localhost:3003
@@ -17,53 +17,32 @@ servers:
   - url: http://localhost:3005
     description: Scan Ingest service/worker
   - url: http://localhost:3006
-    description: Scoring & Results service/worker
+    description: Scoring & Admin service/worker
+  - url: http://localhost:3007
+    description: Results Read Model service (survives scoring downtime)
+  - url: http://localhost:3008
+    description: SMS & WhatsApp Vendor simulator
+  - url: http://localhost:3009
+    description: Notifications dispatcher & reconciler
 
 paths:
   /health:
     get:
       summary: Health check (exposed on all HTTP services)
       responses:
-        "200":
-          description: Service healthy
+        "200": { description: Healthy }
 
   /payments:
     post:
       summary: Start or idempotently fetch an applicant fee payment (port 3001)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [applicantId, gatewayTxnId]
-              properties:
-                applicantId: { type: string }
-                gatewayTxnId: { type: string }
-                amount: { type: integer, default: 500 }
       responses:
-        "200":
-          description: Payment record (created or existing)
-        "400":
-          description: Missing fields
+        "200": { description: Payment record }
 
   /callbacks/gateway:
     post:
       summary: Idempotent payment gateway callback handler (port 3001)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [callbackId, gatewayTxnId, status]
-              properties:
-                callbackId: { type: string }
-                gatewayTxnId: { type: string }
-                status: { type: string, enum: [SUCCESS, FAILED] }
       responses:
-        "200":
-          description: Callback outcome (`applied`, `status`, `stateChanged`)
+        "200": { description: Callback outcome }
 
   /payments/{applicantId}:
     get:
@@ -74,94 +53,60 @@ paths:
           required: true
           schema: { type: string }
       responses:
-        "200":
-          description: Payment record
-        "404":
-          description: Not found
+        "200": { description: Payment record }
+        "404": { description: Not found }
 
   /refunds:
     post:
       summary: Issue an idempotent refund keyed by objectionId (port 3001)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [objectionId]
-              properties:
-                objectionId: { type: string }
-                applicantId: { type: string }
-                amount: { type: integer, default: 500 }
       responses:
-        "200":
-          description: Refund status (`refunded: true | false`)
+        "200": { description: Refund status }
+
+  /objections:
+    post:
+      summary: File a paid answer-key objection (port 3001)
+      responses:
+        "200": { description: Objection record }
+
+  /objections/{objectionId}/resolve:
+    post:
+      summary: Resolve an objection (UPHELD refunds exactly once; REJECTED does not refund) (port 3001)
+      parameters:
+        - in: path
+          name: objectionId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Resolution and refund status }
 
   /centres:
     post:
       summary: Upsert exam centres (port 3002)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [centres]
-              properties:
-                centres:
-                  type: array
-                  items:
-                    type: object
-                    required: [id, district, seats, groundFloor]
-                    properties:
-                      id: { type: string }
-                      district: { type: string }
-                      seats: { type: integer }
-                      groundFloor: { type: boolean }
       responses:
-        "200":
-          description: Centres upserted
+        "200": { description: Centres upserted }
+
+  /centres/{centreId}/cancel:
+    post:
+      summary: Cancel a centre, reallocate only displaced candidates, revoke old QR codes, reissue priority cards (port 3002)
+      parameters:
+        - in: path
+          name: centreId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Displaced candidates reassigned }
 
   /applicants:
     post:
       summary: Upsert applicants (port 3002)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [applicants]
-              properties:
-                applicants:
-                  type: array
-                  items:
-                    type: object
-                    required: [id, applicationTime, districtPrefs, needsGroundFloor]
-                    properties:
-                      id: { type: string }
-                      applicationTime: { type: integer }
-                      districtPrefs: { type: array, items: { type: string } }
-                      needsGroundFloor: { type: boolean }
       responses:
-        "200":
-          description: Applicants upserted
+        "200": { description: Applicants upserted }
 
   /allocations/run:
     post:
       summary: Run deterministic seat allocation in Postgres (port 3002)
-      requestBody:
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                centres: { type: array, items: { type: object } }
-                applicants: { type: array, items: { type: object } }
-                enqueueAdmitCards: { type: boolean, default: false }
       responses:
-        "200":
-          description: Allocation run result
+        "200": { description: Allocation run result }
 
   /allocations/{applicantId}:
     get:
@@ -173,31 +118,17 @@ paths:
           schema: { type: string }
         - in: header
           name: x-applicant-id
-          required: false
           schema: { type: string }
-          description: Optional candidate identity; mismatches return 403
       responses:
-        "200":
-          description: Allocation record
-        "403":
-          description: Cross-candidate access denied
-        "404":
-          description: Allocation not found
+        "200": { description: Allocation record }
+        "403": { description: Cross-candidate access denied }
+        "404": { description: Not found }
 
   /admit-cards/generate:
     post:
       summary: Enqueue bulk admit card generation jobs onto stream:admit-card:bulk (port 3002)
-      requestBody:
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                applicantIds: { type: array, items: { type: string } }
-                crashAfter: { type: integer }
       responses:
-        "202":
-          description: Jobs enqueued
+        "202": { description: Jobs enqueued }
 
   /admit-cards/{applicantId}/reissue:
     post:
@@ -208,12 +139,11 @@ paths:
           required: true
           schema: { type: string }
       responses:
-        "202":
-          description: Priority reissue enqueued
+        "202": { description: Priority reissue enqueued }
 
   /admit-cards/{applicantId}:
     get:
-      summary: Get admit card status and QR token for an applicant (port 3002)
+      summary: Get admit card status and QR token (port 3002)
       parameters:
         - in: path
           name: applicantId
@@ -221,148 +151,85 @@ paths:
           schema: { type: string }
         - in: header
           name: x-applicant-id
-          required: false
           schema: { type: string }
       responses:
-        "200":
-          description: Admit card status & details
-        "403":
-          description: Cross-candidate access denied
-        "404":
-          description: Not found
+        "200": { description: Admit card status }
+        "403": { description: Cross-candidate access denied }
 
   /admit-cards/verify-qr:
     get:
-      summary: Verify an admit card QR token (port 3002)
+      summary: Verify an admit card QR token (returns 410 if revoked) (port 3002)
       parameters:
         - in: query
           name: token
           required: true
           schema: { type: string }
       responses:
-        "200":
-          description: Valid QR metadata
-        "404":
-          description: Invalid token
+        "200": { description: Valid QR metadata }
+        "404": { description: Unknown token }
+        "410": { description: Revoked / replaced QR token }
     post:
       summary: Verify an admit card QR token via JSON body (port 3002)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                token: { type: string }
-                qrToken: { type: string }
       responses:
-        "200":
-          description: Valid QR metadata
-        "404":
-          description: Invalid token
+        "200": { description: Valid QR metadata }
+        "410": { description: Revoked QR token }
 
   /ingest/chunks:
     post:
       summary: Upload a single chunk of a scan batch (port 3005)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [uploadId, expectedChunks, chunkIndex, dataBase64]
-              properties:
-                uploadId: { type: string }
-                expectedChunks: { type: integer }
-                chunkIndex: { type: integer }
-                dataBase64: { type: string }
       responses:
-        "200":
-          description: Chunk recorded
+        "200": { description: Chunk recorded }
 
   /ingest/{uploadId}:
     get:
-      summary: Inspect received chunk indices and batch status for resume (port 3005)
+      summary: Inspect received chunk indices and batch status (port 3005)
       parameters:
         - in: path
           name: uploadId
           required: true
           schema: { type: string }
       responses:
-        "200":
-          description: Batch status and received chunk indices
-        "404":
-          description: Not found
+        "200": { description: Upload status }
 
   /ingest/finalise:
     post:
       summary: Finalise chunked batch upload and deduplicate by SHA-256 content hash (port 3005)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [uploadId, expectedChunks]
-              properties:
-                uploadId: { type: string }
-                expectedChunks: { type: integer }
       responses:
-        "200":
-          description: Result (`ACCEPTED`, `DUPLICATE`, or `INCOMPLETE`)
+        "200": { description: ACCEPTED, DUPLICATE, or INCOMPLETE }
 
   /answer-keys:
     post:
       summary: Upsert an answer key version (port 3006)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [keyVersion, keyData]
-              properties:
-                keyVersion: { type: integer }
-                keyData: { type: object, additionalProperties: { type: array, items: { type: string } } }
       responses:
-        "200":
-          description: Answer key saved
+        "200": { description: Answer key saved }
 
   /scoring/rescore:
     post:
       summary: Enqueue a key-revision rescore onto stream:scoring (port 3006)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [keyVersion]
-              properties:
-                keyVersion: { type: integer }
-                keyData: { type: object }
       responses:
-        "202":
-          description: KeyRevised event enqueued
+        "202": { description: KeyRevised event enqueued }
 
   /exam/publish:
     post:
       summary: Set result publish timestamp gate (port 3006)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                publishAt: { type: string, format: date-time }
       responses:
-        "200":
-          description: Publish time updated
+        "200": { description: Publish time updated }
+
+  /admin/clock:
+    post:
+      summary: Override or reset simulated system clock for deadline testing (port 3006)
+      responses:
+        "200": { description: Clock updated }
+
+  /alerts:
+    get:
+      summary: List dead-letter alerts recorded from corrupt sheets or failed jobs (port 3006)
+      responses:
+        "200": { description: List of DLQ alerts }
 
   /results/{applicantId}:
     get:
-      summary: Look up published result for an applicant with full provenance (port 3006)
+      summary: Look up published result with revision history & provenance (port 3007 read model, also port 3006)
       parameters:
         - in: path
           name: applicantId
@@ -370,83 +237,74 @@ paths:
           schema: { type: string }
         - in: header
           name: x-applicant-id
-          required: false
           schema: { type: string }
       responses:
-        "200":
-          description: Latest mark revision with sheetId, keyVersion, normalisationVersion, revision
-        "403":
-          description: Results not published yet OR cross-candidate access denied
-        "404":
-          description: Result not found
+        "200": { description: Published result with sheetId, shiftId, keyVersion, normalisationVersion, revision, reason, revisions[] }
+        "403": { description: Results not published yet OR cross-candidate access denied }
+        "404": { description: Result not found }
+
+  /notifications/dispatch:
+    post:
+      summary: Enqueue candidate notifications onto stream:notifications (port 3009)
+      responses:
+        "202": { description: Enqueued }
+
+  /notifications/reconcile:
+    post:
+      summary: Query SMS delivery statuses and fall back to WhatsApp for dropped messages (port 3009)
+      responses:
+        "200": { description: Reconciliation counts }
 
   /control:
     get:
-      summary: Read fault-injection switches (ports 3003, 3004)
+      summary: Read fault-injection switches (ports 3003, 3004, 3008)
       responses:
-        "200":
-          description: Current switch state
+        "200": { description: Switch state }
     post:
-      summary: Update fault-injection switches (ports 3003, 3004)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
+      summary: Update fault-injection switches (ports 3003, 3004, 3008)
       responses:
-        "200":
-          description: Updated switch state
+        "200": { description: Updated switch state }
 
   /gateway/pay:
     post:
-      summary: Trigger simulated gateway payment callbacks (port 3003)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [gatewayTxnId]
-              properties:
-                gatewayTxnId: { type: string }
-                status: { type: string, enum: [SUCCESS, FAILED] }
+      summary: Trigger simulated payment callbacks (port 3003)
       responses:
-        "200":
-          description: Callbacks dispatched
-        "504":
-          description: Simulated gateway timeout
+        "200": { description: Callbacks dispatched }
+        "504": { description: Simulated timeout }
 
   /hub/upload:
     post:
-      summary: Upload generated sheet batch in chunks to scan-ingest (port 3004)
-      requestBody:
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                uploadId: { type: string }
-                sheets: { type: array, items: { type: object } }
-                chunkSize: { type: integer }
+      summary: Upload generated sheet batch in chunks (port 3004)
       responses:
-        "200":
-          description: Upload finalised
-        "206":
-          description: Simulated halfway interruption
+        "200": { description: Upload finalised }
+        "206": { description: Simulated halfway interruption }
 
   /hub/resume:
     post:
-      summary: Resume an interrupted batch upload from missing chunks (port 3004)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [uploadId]
-              properties:
-                uploadId: { type: string }
+      summary: Resume an interrupted batch upload (port 3004)
       responses:
-        "200":
-          description: Missing chunks uploaded and finalised
+        "200": { description: Missing chunks uploaded and finalised }
+
+  /sms/send:
+    post:
+      summary: Simulated rate-limited SMS endpoint with silent drops (port 3008)
+      responses:
+        "202": { description: Accepted }
+        "429": { description: Rate limit exceeded }
+
+  /sms/status/{msgId}:
+    get:
+      summary: Query SMS delivery status (port 3008)
+      parameters:
+        - in: path
+          name: msgId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: DELIVERED or UNDELIVERED }
+
+  /whatsapp/send:
+    post:
+      summary: Simulated WhatsApp fallback send endpoint (port 3008)
+      responses:
+        "202": { description: Accepted }

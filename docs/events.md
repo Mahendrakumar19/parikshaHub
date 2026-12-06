@@ -7,7 +7,7 @@ ParikshaHub uses **Redis Streams** paired with a **PostgreSQL transactional outb
 | Field | Type | Description |
 |---|---|---|
 | `eventType` | `string` | Event name + semantic meaning |
-| `payload` | `JSON string` | Event-specific body (versioned implicitly per stream schema v1) |
+| `payload` | `JSON string` | Event-specific body (v1) |
 | `traceId` | `string` | Propagated `x-request-id` across HTTP -> Outbox -> Stream -> Logs |
 | `attempt` | `string (int)` | Delivery attempt counter (`"0"` on initial publish) |
 
@@ -16,31 +16,31 @@ ParikshaHub uses **Redis Streams** paired with a **PostgreSQL transactional outb
 ### 1. `stream:payment-events`
 - **Version:** v1
 - **Producer:** `services/payments` (via `outbox` relay)
-- **Consumer:** Downstream audit/notification hooks (future consumer group)
-- **Retry / DLQ:** N/A (terminal domain events stored in DB + outbox)
+- **Consumer:** Downstream audit/reporting
 - **Events:**
-  - `PaymentInitiated`: `{ applicantId: string, amount: number, gatewayTxnId: string }`
-  - `PaymentSucceeded`: `{ applicantId: string, gatewayTxnId: string, callbackId: string, amount: number, status: "PAID" }`
-  - `PaymentFailed`: `{ applicantId: string, gatewayTxnId: string, callbackId: string, amount: number, status: "FAILED" }`
-  - `RefundIssued`: `{ objectionId: string, applicantId: string, amount: number }`
+  - `PaymentInitiated`: `{ applicantId, amount, gatewayTxnId }`
+  - `PaymentSucceeded`: `{ applicantId, gatewayTxnId, callbackId, amount, status: "PAID" }`
+  - `PaymentFailed`: `{ applicantId, gatewayTxnId, callbackId, amount, status: "FAILED" }`
+  - `ObjectionFiled`: `{ objectionId, applicantId, questionId, feeAmount }`
+  - `RefundIssued`: `{ objectionId, applicantId, amount }`
 
 ### 2. `stream:allocation-events`
 - **Version:** v1
-- **Producer:** `services/allocation`, `workers/admit-card` (via `outbox` relay)
-- **Consumer:** Audit / reporting
+- **Producer:** `services/allocation`, `workers/admit-card`
 - **Events:**
-  - `AllocationCompleted`: `{ runId: string, count: number }`
-  - `AdmitCardGenerated`: `{ applicantId: string, centreId: string | null, cardVersion: number, qrToken: string, worker: string }`
-  - `AdmitCardReissued`: `{ applicantId: string, centreId: string | null, cardVersion: number, qrToken: string, worker: string }`
+  - `AllocationCompleted`: `{ runId, count }`
+  - `CentreCancelled`: `{ centreId, movedCount, runId }`
+  - `AdmitCardGenerated`: `{ applicantId, centreId, cardVersion, qrToken, worker }`
+  - `AdmitCardReissued`: `{ applicantId, centreId, cardVersion, qrToken, worker }`
 
 ### 3. `stream:admit-card:priority` (High Priority)
 - **Version:** v1
-- **Producer:** `services/allocation` (`POST /admit-cards/:applicantId/reissue`)
+- **Producer:** `services/allocation` (`POST /admit-cards/:applicantId/reissue`, `POST /centres/:centreId/cancel`)
 - **Consumer Group:** `admit-card-workers` (`workers/admit-card`)
-- **Priority Rule:** Consumed ahead of `stream:admit-card:bulk` in `runStreamConsumer` polling loop.
+- **Priority Rule:** Always drained ahead of `stream:admit-card:bulk`.
 - **Retry / DLQ:** Max 3 retries with exponential backoff (`150ms * 2^attempt`); dead-letters to `dlq:stream:admit-card:priority`.
 - **Events:**
-  - `AdmitCardReissue`: `{ jobId: string, applicantId: string, centreId: string | null, priority: true }`
+  - `AdmitCardReissue`: `{ jobId, applicantId, centreId, priority: true, reason? }`
 
 ### 4. `stream:admit-card:bulk`
 - **Version:** v1
@@ -48,22 +48,30 @@ ParikshaHub uses **Redis Streams** paired with a **PostgreSQL transactional outb
 - **Consumer Group:** `admit-card-workers` (`workers/admit-card`, horizontally scalable)
 - **Retry / DLQ:** Max 3 retries with exponential backoff (`150ms * 2^attempt`); dead-letters to `dlq:stream:admit-card:bulk`.
 - **Events:**
-  - `AdmitCardGenerate`: `{ jobId: string, applicantId: string, centreId: string | null, priority: false, simulateCrash?: boolean }`
+  - `AdmitCardGenerate`: `{ jobId, applicantId, centreId, priority: false, simulateCrash? }`
 
 ### 5. `stream:scan-ingest`
 - **Version:** v1
 - **Producer:** `workers/scan-ingest` (`POST /ingest/finalise`)
 - **Consumer Group:** `scan-ingest-workers` (`workers/scan-ingest`)
-- **Retry / DLQ:** Max 3 retries with exponential backoff (`250ms * 2^attempt`); dead-letters to `dlq:stream:scan-ingest`.
+- **Retry / DLQ:** Max 3 retries with backoff (`250ms * 2^attempt`); dead-letters to `dlq:stream:scan-ingest`.
 - **Events:**
-  - `BatchIngested`: `{ uploadId: string, batchHash: string, sheetsCount: number }`
+  - `BatchIngested`: `{ uploadId, batchHash, sheetsCount }`
 
 ### 6. `stream:scoring`
 - **Version:** v1
-- **Producer:** `workers/scan-ingest` (`BatchIngested` sheet fan-out), `workers/scoring` (`POST /scoring/rescore`, `RescoreCompleted`)
+- **Producer:** `workers/scan-ingest`, `workers/scoring`
 - **Consumer Group:** `scoring-workers` (`workers/scoring`)
-- **Retry / DLQ:** Max 3 retries with exponential backoff (`150ms * 2^attempt`); dead-letters to `dlq:stream:scoring`.
+- **Retry / DLQ:** Max 2 retries with backoff (`100ms * 2^attempt`); dead-letters to `dlq:stream:scoring` AND inserts an operator alert into `dlq_alerts` (`GET /alerts`).
 - **Events:**
-  - `SheetScoreRequested`: `{ sheetId: string, applicantId: string, uploadId: string }`
-  - `KeyRevised`: `{ keyVersion: number }`
-  - `RescoreCompleted`: `{ keyVersion: number, normVersion: number, updated: number }`
+  - `SheetScoreRequested`: `{ sheetId, applicantId, uploadId, corrupt? }`
+  - `KeyRevised`: `{ keyVersion, reason?, simulateCrashAfter? }`
+  - `RescoreCompleted`: `{ keyVersion, normVersion, updated, reason }`
+
+### 7. `stream:notifications`
+- **Version:** v1
+- **Producer:** `workers/notifications` (`POST /notifications/dispatch`)
+- **Consumer Group:** `notification-workers` (`workers/notifications`)
+- **Retry / DLQ:** Max 5 retries with exponential backoff (`200ms * 2^attempt`) for HTTP `429` vendor rate-limit back-pressure; dead-letters to `dlq:stream:notifications`.
+- **Events:**
+  - `NotifyCandidate`: `{ applicantId, eventKey, message }`
