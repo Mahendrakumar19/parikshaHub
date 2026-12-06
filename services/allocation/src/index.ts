@@ -2,7 +2,9 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import express from "express";
 import {
+  attachAuthRoutes,
   createRedisClient,
+  enforceCandidateAuth,
   log,
   runMigrations,
   startOutboxRelay,
@@ -12,19 +14,11 @@ import { PgAllocationStore } from "./pgStore.js";
 
 export * from "./allocate.js";
 
-function enforceCandidateAccess(req: express.Request, res: express.Response, targetId: string): boolean {
-  const actor = req.header("x-applicant-id");
-  if (actor && actor !== targetId) {
-    res.status(403).json({ error: "forbidden: cross-candidate access denied" });
-    return false;
-  }
-  return true;
-}
-
 export function buildApp(store = new PgAllocationStore()) {
   const app = express();
   app.use(express.json({ limit: "10mb" }));
   app.use(traceMiddleware("allocation"));
+  attachAuthRoutes(app);
 
   app.get("/health", (_req, res) => {
     res.json({ ok: true, service: "allocation" });
@@ -78,7 +72,7 @@ export function buildApp(store = new PgAllocationStore()) {
 
   app.get("/allocations/:applicantId", async (req, res, next) => {
     try {
-      if (!enforceCandidateAccess(req, res, req.params.applicantId)) return;
+      if (!enforceCandidateAuth(req, res, req.params.applicantId)) return;
       const alloc = await store.getAllocation(req.params.applicantId);
       if (!alloc) return res.status(404).json({ error: "allocation not found" });
       res.json(alloc);
@@ -146,7 +140,7 @@ export function buildApp(store = new PgAllocationStore()) {
 
   app.get("/admit-cards/:applicantId", async (req, res, next) => {
     try {
-      if (!enforceCandidateAccess(req, res, req.params.applicantId)) return;
+      if (!enforceCandidateAuth(req, res, req.params.applicantId)) return;
       const status = await store.getAdmitCardStatus(req.params.applicantId);
       if (!status) return res.status(404).json({ error: "admit card not found" });
       res.json(status);

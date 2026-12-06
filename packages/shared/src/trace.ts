@@ -12,7 +12,7 @@ declare global {
 export function traceMiddleware(serviceName: string) {
   return (req: Request, res: Response, next: NextFunction) => {
     res.setHeader("access-control-allow-origin", "*");
-    res.setHeader("access-control-allow-headers", "content-type, x-request-id, x-applicant-id");
+    res.setHeader("access-control-allow-headers", "content-type, authorization, x-request-id, x-applicant-id");
     res.setHeader("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
     if (req.method === "OPTIONS") {
       return res.status(204).end();

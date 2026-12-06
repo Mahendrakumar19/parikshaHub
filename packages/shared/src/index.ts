@@ -1,3 +1,4 @@
+export * from "./auth.js";
 export * from "./clock.js";
 export * from "./db.js";
 export * from "./migrate.js";

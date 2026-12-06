@@ -235,6 +235,21 @@ async function runScenario2(pool: pg.Pool, seed: number) {
   });
   assert.equal(forbidden.status, 403);
 
+  // Verify signed JWT auth isolation
+  const loginRes = await reqJson(`${ALLOCATION_URL}/auth/login`, {
+    method: "POST",
+    body: JSON.stringify({ username: "A-001", password: "demo-candidate" }),
+  });
+  assert.equal(loginRes.status, 200);
+  const selfAccess = await reqJson(`${ALLOCATION_URL}/allocations/A-001`, {
+    headers: { authorization: `Bearer ${loginRes.data.token}` },
+  });
+  assert.equal(selfAccess.status, 200);
+  const crossJwt = await reqJson(`${ALLOCATION_URL}/allocations/A-002`, {
+    headers: { authorization: `Bearer ${loginRes.data.token}` },
+  });
+  assert.equal(crossJwt.status, 403);
+
   const overfilled = await pool.query(`
     SELECT c.id FROM centres c
     LEFT JOIN allocations al ON al.centre_id = c.id

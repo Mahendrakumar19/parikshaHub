@@ -4,7 +4,9 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import {
+  attachAuthRoutes,
   createRedisClient,
+  enforceCandidateAuth,
   log,
   publishStreamMessage,
   runMigrations,
@@ -51,6 +53,7 @@ export function buildApp(store = new PgScoringStore(), redis?: ReturnType<typeof
   const app = express();
   app.use(express.json());
   app.use(traceMiddleware("scoring"));
+  attachAuthRoutes(app);
 
   app.get("/health", (_req, res) => {
     res.json({ ok: true, service: "scoring" });
@@ -249,10 +252,7 @@ export function buildApp(store = new PgScoringStore(), redis?: ReturnType<typeof
 
   app.get("/results/:applicantId", async (req, res, next) => {
     try {
-      const actor = req.header("x-applicant-id");
-      if (actor && actor !== req.params.applicantId) {
-        return res.status(403).json({ error: "forbidden: cross-candidate access denied" });
-      }
+      if (!enforceCandidateAuth(req, res, req.params.applicantId)) return;
       const data = await store.getResultForApplicant(req.params.applicantId);
       if (!data.published) {
         return res.status(403).json({ error: "results not published yet", publishAt: data.publishAt });

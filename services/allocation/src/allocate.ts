@@ -25,20 +25,31 @@ export interface Allocation {
 export function allocate(centres: Centre[], applicants: Applicant[]): Allocation[] {
   const remaining = new Map(centres.map(c => [c.id, c.seats]));
   const sortedCentres = [...centres].sort((a, b) => a.id.localeCompare(b.id));
+
+  // Pre-index centres by district in deterministic id order so 9 lakh scale stays O(N)
+  const byDistrict = new Map<string, Centre[]>();
+  for (const c of sortedCentres) {
+    const list = byDistrict.get(c.district);
+    if (list) list.push(c);
+    else byDistrict.set(c.district, [c]);
+  }
+
   const ordered = [...applicants].sort(
     (a, b) => a.applicationTime - b.applicationTime || a.id.localeCompare(b.id)
   );
 
   return ordered.map(app => {
-    for (const district of app.districtPrefs.slice(0, 3)) {
-      const pick = sortedCentres.find(c =>
-        c.district === district &&
-        (remaining.get(c.id) ?? 0) > 0 &&
-        (!app.needsGroundFloor || c.groundFloor)
-      );
-      if (pick) {
-        remaining.set(pick.id, (remaining.get(pick.id) ?? 0) - 1);
-        return { applicantId: app.id, centreId: pick.id };
+    const prefs = app.districtPrefs;
+    const limit = Math.min(3, prefs.length);
+    for (let i = 0; i < limit; i++) {
+      const list = byDistrict.get(prefs[i]);
+      if (!list) continue;
+      for (let j = 0; j < list.length; j++) {
+        const c = list[j];
+        if ((remaining.get(c.id) ?? 0) > 0 && (!app.needsGroundFloor || c.groundFloor)) {
+          remaining.set(c.id, (remaining.get(c.id) ?? 0) - 1);
+          return { applicantId: app.id, centreId: c.id };
+        }
       }
     }
     return { applicantId: app.id, centreId: null };

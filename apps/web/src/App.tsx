@@ -10,15 +10,52 @@ const URLS = {
 
 type Role = "candidate" | "admin" | "helpdesk" | "department";
 
+const DEMO_USERS: { label: string; username: string; password: string; role: Role }[] = [
+  { label: "Candidate (A-001)", username: "A-001", password: "demo-candidate", role: "candidate" },
+  { label: "Admin (Controller)", username: "admin", password: "demo-admin", role: "admin" },
+  { label: "Helpdesk", username: "helpdesk", password: "demo-helpdesk", role: "helpdesk" },
+  { label: "Department (DEPT-A)", username: "DEPT-A", password: "demo-dept", role: "department" },
+];
+
 export default function App() {
   const [role, setRole] = useState<Role>("candidate");
+  const [token, setToken] = useState<string>("");
+  const [loggedUser, setLoggedUser] = useState<string>("Not signed in");
+  const [username, setUsername] = useState("A-001");
+  const [password, setPassword] = useState("demo-candidate");
   const [applicantId, setApplicantId] = useState("A-001");
   const [qrToken, setQrToken] = useState("");
-  const [output, setOutput] = useState<string>("Select an action to query the live ParikshaHub services.");
+  const [output, setOutput] = useState<string>("Sign in using a demo account or select an action.");
+
+  async function login(u = username, p = password) {
+    try {
+      const res = await fetch(`${URLS.results}/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: u, password: p }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setOutput(`Login failed (HTTP ${res.status}): ${JSON.stringify(data)}`);
+        return;
+      }
+      setToken(data.token);
+      setRole(data.role);
+      setLoggedUser(`${data.sub} (${data.role})`);
+      if (data.role === "candidate") setApplicantId(data.sub);
+      setOutput(`Signed in as ${data.sub} (${data.role}) with HS256 JWT.`);
+    } catch (err) {
+      setOutput(`Login error: ${String(err)}`);
+    }
+  }
 
   async function callApi(url: string, init?: RequestInit) {
     try {
-      const res = await fetch(url, init);
+      const headers: Record<string, string> = {
+        ...(init?.headers as Record<string, string> | undefined),
+      };
+      if (token) headers.authorization = `Bearer ${token}`;
+      const res = await fetch(url, { ...init, headers });
       const text = await res.text();
       setOutput(`HTTP ${res.status}\n${text}`);
     } catch (err) {
@@ -29,6 +66,32 @@ export default function App() {
   return (
     <div style={{ maxWidth: 920, margin: "24px auto", padding: 20, background: "#fff", borderRadius: 8, border: "1px solid #d0d7de" }}>
       <h1 style={{ marginTop: 0 }}>ParikshaHub Operations Portal</h1>
+
+      <div style={{ padding: 12, marginBottom: 16, background: "#f6f8fa", borderRadius: 6, border: "1px solid #d0d7de" }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 8 }}>
+          <strong>Demo Login:</strong>
+          {DEMO_USERS.map(d => (
+            <button
+              key={d.username}
+              onClick={() => {
+                setUsername(d.username);
+                setPassword(d.password);
+                login(d.username, d.password);
+              }}
+              style={{ padding: "4px 10px", cursor: "pointer" }}
+            >
+              {d.label}
+            </button>
+          ))}
+          <span style={{ marginLeft: "auto", fontSize: 13 }}>Session: <strong>{loggedUser}</strong></span>
+        </div>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <input value={username} onChange={e => setUsername(e.target.value)} placeholder="username" style={{ padding: 4 }} />
+          <input type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="password" style={{ padding: 4 }} />
+          <button onClick={() => login()}>Sign In</button>
+        </div>
+      </div>
+
       <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
         {(["candidate", "admin", "helpdesk", "department"] as Role[]).map(r => (
           <button
@@ -59,31 +122,13 @@ export default function App() {
             <button onClick={() => callApi(`${URLS.payments}/payments/${encodeURIComponent(applicantId)}`)}>
               Payment Status
             </button>
-            <button
-              onClick={() =>
-                callApi(`${URLS.allocation}/allocations/${encodeURIComponent(applicantId)}`, {
-                  headers: { "x-applicant-id": applicantId },
-                })
-              }
-            >
+            <button onClick={() => callApi(`${URLS.allocation}/allocations/${encodeURIComponent(applicantId)}`)}>
               Centre Allocation
             </button>
-            <button
-              onClick={() =>
-                callApi(`${URLS.allocation}/admit-cards/${encodeURIComponent(applicantId)}`, {
-                  headers: { "x-applicant-id": applicantId },
-                })
-              }
-            >
+            <button onClick={() => callApi(`${URLS.allocation}/admit-cards/${encodeURIComponent(applicantId)}`)}>
               Admit Card Status
             </button>
-            <button
-              onClick={() =>
-                callApi(`${URLS.results}/results/${encodeURIComponent(applicantId)}`, {
-                  headers: { "x-applicant-id": applicantId },
-                })
-              }
-            >
+            <button onClick={() => callApi(`${URLS.results}/results/${encodeURIComponent(applicantId)}`)}>
               Lookup Published Result (Read Model)
             </button>
           </div>

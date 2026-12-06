@@ -1,7 +1,9 @@
 import express from "express";
 import type { Redis } from "ioredis";
 import {
+  attachAuthRoutes,
   createRedisClient,
+  enforceCandidateAuth,
   getCurrentTimeMs,
   getPool,
   log,
@@ -13,6 +15,7 @@ export function buildApp(redis?: Redis) {
   const app = express();
   app.use(express.json());
   app.use(traceMiddleware("results"));
+  attachAuthRoutes(app);
 
   const pool = getPool();
 
@@ -23,10 +26,7 @@ export function buildApp(redis?: Redis) {
   app.get("/results/:applicantId", async (req, res, next) => {
     try {
       const applicantId = req.params.applicantId;
-      const actor = req.header("x-applicant-id");
-      if (actor && actor !== applicantId) {
-        return res.status(403).json({ error: "forbidden: cross-candidate access denied" });
-      }
+      if (!enforceCandidateAuth(req, res, applicantId)) return;
 
       // Check publish gate (Redis first, Postgres fallback)
       let publishAt: string | null = null;

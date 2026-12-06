@@ -1,6 +1,8 @@
 import express from "express";
 import {
+  attachAuthRoutes,
   createRedisClient,
+  enforceCandidateAuth,
   log,
   runMigrations,
   startOutboxRelay,
@@ -12,6 +14,7 @@ export function buildApp(store = new PgPaymentStore()) {
   const app = express();
   app.use(express.json());
   app.use(traceMiddleware("payments"));
+  attachAuthRoutes(app);
 
   app.get("/health", (_req, res) => {
     res.json({ ok: true, service: "payments" });
@@ -55,6 +58,7 @@ export function buildApp(store = new PgPaymentStore()) {
 
   app.get("/payments/:applicantId", async (req, res, next) => {
     try {
+      if (!enforceCandidateAuth(req, res, req.params.applicantId)) return;
       const p = await store.get(req.params.applicantId);
       if (!p) return res.status(404).json({ error: "not found" });
       res.json(p);
