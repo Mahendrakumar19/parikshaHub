@@ -34,6 +34,20 @@ paths:
       responses:
         "200": { description: Healthy }
 
+  /auth/login:
+    post:
+      summary: Authenticate demo user and issue HS256 JWT (ports 3001, 3002, 3006, 3007)
+      responses:
+        "200": { description: JWT token, sub, and role }
+        "401": { description: Invalid credentials }
+
+  /auth/me:
+    get:
+      summary: Validate Bearer JWT and return decoded claims (ports 3001, 3002, 3006, 3007)
+      responses:
+        "200": { description: Decoded JWT claims }
+        "401": { description: Unauthorized }
+
   /payments:
     post:
       summary: Start or idempotently fetch an applicant fee payment (port 3001)

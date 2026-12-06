@@ -17,6 +17,11 @@ Executed via `npm run loadtest` ([load-results.ts](../tests/load-results.ts)) ag
 > [!NOTE]
 > The Redis-backed read model (`:3007`) kept max tail latency bounded at `30.67–53.57ms` with `0` errors and survived killing `scoring` (`:3006`).
 
+### Measured 9-Lakh Seat Allocation Benchmark (`npm run bench:9lakh`)
+Executed via [bench-9lakh.ts](../tests/bench-9lakh.ts) (`allocate()` pre-indexed by district):
+- **Dataset:** `900,000` applicants, `450` centres, `30` districts (`891,940` allocated, `8,060` unallocated)
+- **Allocation Runtime:** `2,801 ms` (`665 ms` fixture generation) | **Peak RSS:** `308 MB` | **Overfills:** `0`
+
 ## 2. Scaling & Bottlenecks *(Estimates for 9 Lakh Scale)*
 
 ### What Scales

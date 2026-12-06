@@ -53,6 +53,10 @@ npm --workspace=web run dev
   ```bash
   npm run loadtest
   ```
+- **9-lakh seat allocation scale benchmark (900,000 applicants, 450 centres, 30 districts):**
+  ```bash
+  npm run bench:9lakh
+  ```
 - **Frontend build check:**
   ```bash
   npm --workspace=web run build
@@ -60,7 +64,14 @@ npm --workspace=web run dev
 
 ## Demo Logins, Live URL & Video
 
-- **Role Views in UI (`http://localhost:5173`):** Candidate (`A-001` + `x-applicant-id` header), Admin (Progress, Readiness, Review Queue, DLQ Alerts, Merit Rebuild), Helpdesk, and Department Webhook Deliveries. Full JWT authentication is not yet wired.
+| Role | Username | Password | Scope |
+|---|---|---|---|
+| Candidate | `A-001` | `demo-candidate` | Own payment, allocation, admit card, result (`sub === applicantId`) |
+| Admin (Controller) | `admin` | `demo-admin` | Progress, readiness, review queue, DLQ alerts, merit rebuild |
+| Helpdesk | `helpdesk` | `demo-helpdesk` | Lookup any candidate's admit card status or mark revisions |
+| Department | `DEPT-A` | `demo-dept` | Department webhook delivery inspection & retry |
+
+Endpoints issue and verify HS256 JWT tokens via `POST /auth/login` and `Authorization: Bearer <token>` (also accepting `x-applicant-id` for scripted test compatibility).
 - **Live URL / Video Link:** Not deployed publicly in this local workspace.
 
 ## Documentation Index

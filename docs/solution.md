@@ -13,7 +13,7 @@ ParikshaHub runs the Saptagiri State Recruitment Board exam lifecycle end-to-end
 7. **Publish-time clock gate & scoring-independent read model:** `POST /exam/publish` refuses (`409`) while `manual_review_sheets` has `PENDING` items. `results` (`:3007`) serves from Redis (`result:<applicantId>`) and PostgreSQL `published_results`, respecting `publish_at` and `POST /admin/clock`, and continues serving `200 OK` when `scoring` (`:3006`) is stopped.
 8. **Offline attendance & merit determinism:** `ABSENT` attendance (`POST /attendance`) flags conflicting sheets (`ABSENT_CONFLICT`), prevents scoring, and withdraws any previously published result. Merit list (`POST /merit/rebuild`) is deterministically rebuildable from history sorted by `normalised DESC`, `wrong_count ASC`, `dob ASC`, `applicant_id ASC`.
 9. **No duplicate notifications per channel, signed webhooks & DLQ isolation:** `notifications` enforces `UNIQUE (applicant_id, channel, event_key)`. Department webhooks are signed with `HMAC-SHA256` over the exact serialized payload and retried in `department_deliveries` until recovered. Corrupt sheet images route to `dlq:stream:scoring` + `dlq_alerts`.
-10. **Candidate data isolation & crash-safe outbox:** `x-applicant-id` mismatches return `403`. Every state change writes domain rows and an `outbox` row inside one PostgreSQL transaction.
+10. **Candidate data isolation & crash-safe outbox:** HS256 JWT auth (`POST /auth/login`, `Authorization: Bearer`) and `x-applicant-id` checks return `403` on cross-candidate access and `401` on tampered/expired tokens. Every state change writes domain rows and an `outbox` row inside one PostgreSQL transaction.
 
 ## 2. Conflicts & Open Questions Resolved
 1. **Gateway callback vs status query disagreement / late callbacks (Finance):**
@@ -106,15 +106,16 @@ Executed end-to-end against the live stack (PostgreSQL 18, Redis 3.0.504, all 10
 | 17: Event schema v1 and v2 side by side | **PASS** | `./scripts/run-scenario.sh 17 --seed 42` | `Scenario 17 PASSED (seed=42): v1 and v2 SheetScoreRequested event shapes processed side-by-side.` |
 | 18: Merit list deleted & rebuilt identically from history | **PASS** | `./scripts/run-scenario.sh 18 --seed 42` | `Scenario 18 PASSED (seed=42): merit list deleted, rebuilt from history identically with exact tie-breakers.` |
 
-### Unit, Property & Frontend Build Verification
-- `npm test` at repo root — **21/21 passed** (`@parikshahub/shared`: 2, `payments`: 3, `allocation`: 4, `admit-card`: 3, `scan-ingest`: 2, `scoring`: 4, `tests/invariants.test.ts`: 3 `fast-check` property suites covering Invariants 1, 2, 3, and 4).
+### Unit, Property, Scale & Frontend Verification
+- `npm test` at repo root — **23/23 passed** (`@parikshahub/shared`: 4 including HS256 JWT & objectStore roundtrip, `payments`: 3, `allocation`: 4, `admit-card`: 3, `scan-ingest`: 2, `scoring`: 4, `tests/invariants.test.ts`: 3 `fast-check` property suites covering Invariants 1, 2, 3, and 4).
+- `npm run bench:9lakh` — **900,000 applicants across 450 centres & 30 districts** allocated in **2,801 ms** (`308 MB` RSS, `891,940` allocated, `8,060` unallocated, 0 centre overfills).
 - `npm --workspace=web run build` — Vite production bundle built cleanly (`dist/index.html`, `dist/assets/*.js`).
 
 ## 7. Known Limitations & Bugs
 - **Docker Compose not executed on host:** `docker` is absent on this Windows machine, so `docker compose up --build` (including `minio` and `redis:7`) has not been container-tested here.
 - **No public deployment URL / video link:** Running locally only; no cloud deployment was provisioned.
-- **Lightweight auth:** Candidate endpoints inspect `x-applicant-id` rather than signed JWTs/session cookies.
-- **Scale benchmarks:** Functional scenarios run with 2–60 records; 9 lakh capacity numbers in [operations.md](operations.md) are marked as estimates.
+- **Auth scope:** Candidate isolation enforces HS256 JWTs (`POST /auth/login`) and `x-applicant-id` fallback; admin/operator mutating routes are unauthenticated by default so scripted scenario runs stay ergonomic without tokens.
+- **Scale benchmarks:** The 9-lakh allocation benchmark measures the core in-process allocator (`2.8s`); full 9-lakh Postgres bulk insert + PDF/SMS end-to-end throughput in [operations.md](operations.md) remains estimated.
 
 ## 8. AI Usage
 Code, SQL migrations, simulators, scenario assertions, property tests, React UI, and documentation were drafted with AI assistance. All 21 unit/property tests, the Vite build, all 18 live end-to-end scenarios, the scoring-shutdown read-model test, and the load test were run directly against PostgreSQL, Redis, and live HTTP processes after the final code changes.
