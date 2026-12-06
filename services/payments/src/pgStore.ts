@@ -200,4 +200,98 @@ export class PgPaymentStore {
       return { refunded: true, objectionId };
     });
   }
+
+  async fileObjection(
+    objectionId: string,
+    applicantId: string,
+    questionId: string,
+    feeAmount = 100,
+    traceId?: string
+  ) {
+    return withTransaction(async client => {
+      const res = await client.query<{
+        objection_id: string;
+        applicant_id: string;
+        question_id: string;
+        fee_amount: number;
+        status: string;
+      }>(
+        `INSERT INTO objections (objection_id, applicant_id, question_id, fee_amount, status, trace_id)
+         VALUES ($1, $2, $3, $4, 'PENDING', $5)
+         ON CONFLICT (objection_id) DO NOTHING
+         RETURNING objection_id, applicant_id, question_id, fee_amount, status`,
+        [objectionId, applicantId, questionId, feeAmount, traceId ?? null]
+      );
+      if (res.rows.length > 0) {
+        await enqueueOutbox(
+          client,
+          STREAMS.PAYMENT_EVENTS,
+          "ObjectionFiled",
+          { objectionId, applicantId, questionId, feeAmount },
+          traceId
+        );
+        return { created: true, ...res.rows[0] };
+      }
+      const existing = await client.query(
+        `SELECT objection_id, applicant_id, question_id, fee_amount, status
+         FROM objections WHERE objection_id = $1`,
+        [objectionId]
+      );
+      return { created: false, ...existing.rows[0] };
+    });
+  }
+
+  async resolveObjection(
+    objectionId: string,
+    decision: "UPHELD" | "REJECTED",
+    traceId?: string
+  ): Promise<{ objectionId: string; status: string; refunded: boolean }> {
+    return withTransaction(async client => {
+      const objRes = await client.query<{
+        objection_id: string;
+        applicant_id: string;
+        fee_amount: number;
+        status: string;
+      }>(
+        `SELECT objection_id, applicant_id, fee_amount, status
+         FROM objections WHERE objection_id = $1 FOR UPDATE`,
+        [objectionId]
+      );
+      if (objRes.rows.length === 0) {
+        throw new Error(`objection ${objectionId} not found`);
+      }
+      const obj = objRes.rows[0];
+      if (obj.status === "PENDING") {
+        await client.query(
+          `UPDATE objections SET status = $2, resolved_at = now() WHERE objection_id = $1`,
+          [objectionId, decision]
+        );
+      }
+      let refunded = false;
+      if (decision === "UPHELD" && (obj.status === "PENDING" || obj.status === "UPHELD")) {
+        const refRes = await client.query(
+          `INSERT INTO refunds (objection_id, applicant_id, amount, trace_id)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (objection_id) DO NOTHING
+           RETURNING id`,
+          [objectionId, obj.applicant_id, obj.fee_amount, traceId ?? null]
+        );
+        refunded = refRes.rows.length > 0;
+        if (refunded) {
+          await enqueueOutbox(
+            client,
+            STREAMS.PAYMENT_EVENTS,
+            "RefundIssued",
+            { objectionId, applicantId: obj.applicant_id, amount: obj.fee_amount },
+            traceId
+          );
+        }
+      }
+      return {
+        objectionId,
+        status: obj.status === "PENDING" ? decision : obj.status,
+        refunded,
+      };
+    });
+  }
 }

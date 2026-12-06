@@ -301,18 +301,29 @@ export class PgAllocationStore {
   }
 
   async verifyQr(token: string) {
+    const revoked = await this.pool.query(
+      `SELECT applicant_id FROM revoked_qr_tokens WHERE qr_token = $1`,
+      [token]
+    );
+    if (revoked.rows.length > 0) {
+      return { valid: false, revoked: true, applicantId: revoked.rows[0].applicant_id };
+    }
     const { rows } = await this.pool.query<{
       applicant_id: string;
       centre_id: string | null;
       card_version: number;
       qr_token: string;
+      valid: boolean;
     }>(
-      `SELECT applicant_id, centre_id, card_version, qr_token
+      `SELECT applicant_id, centre_id, card_version, qr_token, valid
        FROM admit_cards WHERE qr_token = $1`,
       [token]
     );
     if (rows.length === 0) return null;
     const r = rows[0];
+    if (!r.valid) {
+      return { valid: false, revoked: true, applicantId: r.applicant_id };
+    }
     return {
       valid: true,
       applicantId: r.applicant_id,
@@ -320,5 +331,137 @@ export class PgAllocationStore {
       cardVersion: r.card_version,
       qrToken: r.qr_token,
     };
+  }
+
+  /**
+   * Scenario 3: Cancel a centre and reallocate ONLY its displaced applicants
+   * without disturbing anyone else, invalidating old QR tokens, enqueuing
+   * priority admit card reissues, and notifying each displaced candidate once.
+   */
+  async cancelCentre(centreId: string, traceId?: string) {
+    const runId = `cancel-${centreId}-${randomUUID().slice(0, 6)}`;
+    return withTransaction(async client => {
+      const cCheck = await client.query<{ id: string; cancelled: boolean }>(
+        `SELECT id, cancelled FROM centres WHERE id = $1 FOR UPDATE`,
+        [centreId]
+      );
+      if (cCheck.rows.length === 0) {
+        throw new Error(`centre ${centreId} not found`);
+      }
+
+      await client.query(`UPDATE centres SET cancelled = true WHERE id = $1`, [centreId]);
+
+      const displacedRes = await client.query<{
+        id: string;
+        application_time: string;
+        district_prefs: string[];
+        needs_ground_floor: boolean;
+      }>(
+        `SELECT ap.id, ap.application_time, ap.district_prefs, ap.needs_ground_floor
+         FROM allocations al
+         JOIN applicants ap ON ap.id = al.applicant_id
+         WHERE al.centre_id = $1
+         ORDER BY ap.application_time ASC, ap.id ASC`,
+        [centreId]
+      );
+
+      // Compute remaining seats across active (non-cancelled) centres
+      const activeCentresRes = await client.query<{
+        id: string;
+        district: string;
+        seats: number;
+        ground_floor: boolean;
+        used: string;
+      }>(
+        `SELECT c.id, c.district, c.seats, c.ground_floor, COUNT(al.applicant_id) AS used
+         FROM centres c
+         LEFT JOIN allocations al ON al.centre_id = c.id
+         WHERE c.cancelled = false AND c.id != $1
+         GROUP BY c.id, c.district, c.seats, c.ground_floor
+         ORDER BY c.id ASC`,
+        [centreId]
+      );
+
+      const remainingCentres = activeCentresRes.rows.map(c => ({
+        id: c.id,
+        district: c.district,
+        remaining: Math.max(0, c.seats - Number(c.used)),
+        groundFloor: c.ground_floor,
+      }));
+
+      const reassigned: { applicantId: string; newCentreId: string | null }[] = [];
+
+      for (const ap of displacedRes.rows) {
+        const prefs = ap.district_prefs.slice(0, 3);
+        let picked = remainingCentres.find(
+          c => prefs.includes(c.district) && c.remaining > 0 && (!ap.needs_ground_floor || c.groundFloor)
+        );
+        // Fallback: any active centre with capacity honoring ground floor
+        if (!picked) {
+          picked = remainingCentres.find(
+            c => c.remaining > 0 && (!ap.needs_ground_floor || c.groundFloor)
+          );
+        }
+        const newCentreId = picked ? picked.id : null;
+        if (picked) picked.remaining -= 1;
+
+        await client.query(
+          `UPDATE allocations SET centre_id = $2, run_id = $3, allocated_at = now() WHERE applicant_id = $1`,
+          [ap.id, newCentreId, runId]
+        );
+
+        // Invalidate existing card and record its QR token as revoked
+        const oldCard = await client.query<{ qr_token: string }>(
+          `UPDATE admit_cards SET valid = false, updated_at = now()
+           WHERE applicant_id = $1
+           RETURNING qr_token`,
+          [ap.id]
+        );
+        if (oldCard.rows.length > 0) {
+          await client.query(
+            `INSERT INTO revoked_qr_tokens (qr_token, applicant_id)
+             VALUES ($1, $2)
+             ON CONFLICT (qr_token) DO NOTHING`,
+            [oldCard.rows[0].qr_token, ap.id]
+          );
+        }
+
+        // Enqueue priority reissue
+        const jobId = `reissue-cancel-${centreId}-${ap.id}`;
+        await client.query(
+          `INSERT INTO admit_card_jobs (job_id, applicant_id, priority, status, trace_id)
+           VALUES ($1, $2, true, 'PENDING', $3)
+           ON CONFLICT (job_id) DO NOTHING`,
+          [jobId, ap.id, traceId ?? null]
+        );
+        await enqueueOutbox(
+          client,
+          STREAMS.ADMIT_CARD_PRIORITY,
+          "AdmitCardReissue",
+          { jobId, applicantId: ap.id, centreId: newCentreId, priority: true, reason: `centre_cancelled:${centreId}` },
+          traceId
+        );
+
+        // Notify once per channel
+        await client.query(
+          `INSERT INTO notifications (applicant_id, channel, event_key, payload)
+           VALUES ($1, 'sms', $2, $3::jsonb)
+           ON CONFLICT (applicant_id, channel, event_key) DO NOTHING`,
+          [ap.id, `centre-cancelled-${centreId}`, JSON.stringify({ oldCentreId: centreId, newCentreId })]
+        );
+
+        reassigned.push({ applicantId: ap.id, newCentreId });
+      }
+
+      await enqueueOutbox(
+        client,
+        STREAMS.ALLOCATION_EVENTS,
+        "CentreCancelled",
+        { centreId, movedCount: reassigned.length, runId },
+        traceId
+      );
+
+      return { centreId, movedCount: reassigned.length, reassigned };
+    });
   }
 }

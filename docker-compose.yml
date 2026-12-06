@@ -108,3 +108,41 @@ services:
     ports: ["3004:3004"]
     depends_on:
       - scan-ingest
+
+  results:
+    build: .
+    command: ["npm", "--workspace=results", "start"]
+    environment:
+      DATABASE_URL: postgres://parikshahub:parikshahub@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      RESULTS_PORT: "3007"
+    ports: ["3007:3007"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  notification-vendors-sim:
+    build: .
+    command: ["npm", "--workspace=notification-vendors-sim", "start"]
+    environment:
+      VENDOR_SIM_PORT: "3008"
+    ports: ["3008:3008"]
+
+  notifications:
+    build: .
+    command: ["npm", "--workspace=notifications", "start"]
+    environment:
+      DATABASE_URL: postgres://parikshahub:parikshahub@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      NOTIFICATIONS_PORT: "3009"
+      VENDOR_SIM_URL: http://notification-vendors-sim:3008
+    ports: ["3009:3009"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      notification-vendors-sim:
+        condition: service_started

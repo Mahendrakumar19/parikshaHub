@@ -39,8 +39,8 @@ export async function handleAdmitCardMessage(msg: StreamEnvelope): Promise<void>
   }
 
   await withTransaction(async client => {
-    const existing = await client.query<{ card_version: number }>(
-      `SELECT card_version FROM admit_cards WHERE applicant_id = $1 FOR UPDATE`,
+    const existing = await client.query<{ card_version: number; qr_token: string }>(
+      `SELECT card_version, qr_token FROM admit_cards WHERE applicant_id = $1 FOR UPDATE`,
       [applicantId]
     );
 
@@ -54,18 +54,28 @@ export async function handleAdmitCardMessage(msg: StreamEnvelope): Promise<void>
       return;
     }
 
+    if (existing.rows.length > 0 && isPriority) {
+      await client.query(
+        `INSERT INTO revoked_qr_tokens (qr_token, applicant_id)
+         VALUES ($1, $2)
+         ON CONFLICT (qr_token) DO NOTHING`,
+        [existing.rows[0].qr_token, applicantId]
+      );
+    }
+
     const nextVersion = existing.rows.length > 0 ? existing.rows[0].card_version + 1 : 1;
     const qrToken = makeQrToken(applicantId, centreId, nextVersion);
     const cardPayload = `card-${applicantId}-${centreId ?? "NONE"}-v${nextVersion}`;
 
     await client.query(
-      `INSERT INTO admit_cards (applicant_id, centre_id, card_version, qr_token, payload, trace_id)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO admit_cards (applicant_id, centre_id, card_version, qr_token, payload, valid, trace_id)
+       VALUES ($1, $2, $3, $4, $5, true, $6)
        ON CONFLICT (applicant_id) DO UPDATE SET
          centre_id = EXCLUDED.centre_id,
          card_version = EXCLUDED.card_version,
          qr_token = EXCLUDED.qr_token,
          payload = EXCLUDED.payload,
+         valid = true,
          trace_id = EXCLUDED.trace_id,
          updated_at = now()`,
       [applicantId, centreId, nextVersion, qrToken, cardPayload, msg.traceId]

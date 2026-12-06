@@ -33,3 +33,41 @@ export function rescoreAll(
       revision: s.current.revision + 1,
     }));
 }
+
+function meanAndSd(nums: number[]): { mean: number; sd: number } {
+  if (nums.length === 0) return { mean: 0, sd: 0 };
+  const mean = nums.reduce((a, b) => a + b, 0) / nums.length;
+  const variance = nums.reduce((acc, x) => acc + (x - mean) ** 2, 0) / nums.length;
+  return { mean, sd: Math.sqrt(variance) };
+}
+
+/**
+ * Brief normalisation formula:
+ * normalised = (raw - shiftMean) / shiftSd * overallSd + overallMean, rounded to 2 decimal places.
+ */
+export function computeNormalisedMap(
+  entries: { sheetId: string; shiftId: string; raw: number }[]
+): Map<string, number> {
+  const out = new Map<string, number>();
+  if (entries.length === 0) return out;
+  const overall = meanAndSd(entries.map(e => e.raw));
+  const byShift = new Map<string, number[]>();
+  for (const e of entries) {
+    const arr = byShift.get(e.shiftId) ?? [];
+    arr.push(e.raw);
+    byShift.set(e.shiftId, arr);
+  }
+  const shiftStats = new Map<string, { mean: number; sd: number }>();
+  for (const [s, arr] of byShift) {
+    shiftStats.set(s, meanAndSd(arr));
+  }
+  for (const e of entries) {
+    const st = shiftStats.get(e.shiftId)!;
+    const val =
+      st.sd === 0
+        ? overall.mean
+        : ((e.raw - st.mean) / st.sd) * overall.sd + overall.mean;
+    out.set(e.sheetId, Number(val.toFixed(2)));
+  }
+  return out;
+}

@@ -8,6 +8,7 @@ export const STREAMS = {
   ADMIT_CARD_BULK: "stream:admit-card:bulk",
   SCAN_INGEST: "stream:scan-ingest",
   SCORING: "stream:scoring",
+  NOTIFICATIONS: "stream:notifications",
 } as const;
 
 export function dlqStream(stream: string): string {
@@ -116,6 +117,7 @@ export interface ConsumerOptions {
   maxRetries?: number;
   baseBackoffMs?: number;
   handler: (msg: StreamEnvelope) => Promise<void>;
+  onDlq?: (msg: StreamEnvelope, error: string) => Promise<void>;
   signal?: AbortSignal;
 }
 
@@ -125,7 +127,8 @@ async function handleFailure(
   env: StreamEnvelope,
   err: unknown,
   maxRetries: number,
-  baseBackoffMs: number
+  baseBackoffMs: number,
+  onDlq?: (msg: StreamEnvelope, error: string) => Promise<void>
 ) {
   const nextAttempt = env.attempt + 1;
   const errMsg = err instanceof Error ? err.message : String(err);
@@ -142,6 +145,9 @@ async function handleFailure(
       env.traceId,
       nextAttempt
     );
+    if (onDlq) {
+      await onDlq(env, errMsg);
+    }
   }
 }
 
@@ -159,6 +165,7 @@ export async function runStreamConsumer(opts: ConsumerOptions): Promise<void> {
     maxRetries = 3,
     baseBackoffMs = 250,
     handler,
+    onDlq,
     signal,
   } = opts;
 
@@ -201,7 +208,7 @@ export async function runStreamConsumer(opts: ConsumerOptions): Promise<void> {
               await handler(env);
               await redis.xack(streamName, group, entryId);
             } catch (err) {
-              await handleFailure(redis, streamName, env, err, maxRetries, baseBackoffMs);
+              await handleFailure(redis, streamName, env, err, maxRetries, baseBackoffMs, onDlq);
               await redis.xack(streamName, group, entryId);
             }
           }
@@ -221,7 +228,7 @@ export async function runStreamConsumer(opts: ConsumerOptions): Promise<void> {
         try {
           await handler(env);
         } catch (err) {
-          await handleFailure(redis, stream, env, err, maxRetries, baseBackoffMs);
+          await handleFailure(redis, stream, env, err, maxRetries, baseBackoffMs, onDlq);
         } finally {
           await redis.lrem(`inflight:${stream}:${group}`, 1, raw);
         }

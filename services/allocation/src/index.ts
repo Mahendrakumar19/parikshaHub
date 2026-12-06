@@ -41,6 +41,15 @@ export function buildApp(store = new PgAllocationStore()) {
     }
   });
 
+  app.post("/centres/:centreId/cancel", async (req, res, next) => {
+    try {
+      const result = await store.cancelCentre(req.params.centreId, req.traceId);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.post("/applicants", async (req, res, next) => {
     try {
       const applicants = req.body?.applicants;
@@ -107,6 +116,7 @@ export function buildApp(store = new PgAllocationStore()) {
       if (!token) return res.status(400).json({ error: "token query parameter required" });
       const info = await store.verifyQr(token);
       if (!info) return res.status(404).json({ valid: false });
+      if (!info.valid) return res.status(410).json(info);
       res.json(info);
     } catch (err) {
       next(err);
@@ -119,6 +129,7 @@ export function buildApp(store = new PgAllocationStore()) {
       if (!token) return res.status(400).json({ error: "token required" });
       const info = await store.verifyQr(token);
       if (!info) return res.status(404).json({ valid: false });
+      if (!info.valid) return res.status(410).json(info);
       res.json(info);
     } catch (err) {
       next(err);

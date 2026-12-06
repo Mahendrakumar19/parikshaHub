@@ -79,6 +79,38 @@ export function buildApp(store = new PgPaymentStore()) {
     }
   });
 
+  app.post("/objections", async (req, res, next) => {
+    try {
+      const { objectionId, applicantId, questionId, feeAmount } = req.body ?? {};
+      if (!objectionId || !applicantId || !questionId) {
+        return res.status(400).json({ error: "objectionId, applicantId, and questionId required" });
+      }
+      const result = await store.fileObjection(
+        String(objectionId),
+        String(applicantId),
+        String(questionId),
+        Number(feeAmount ?? 100),
+        req.traceId
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post("/objections/:objectionId/resolve", async (req, res, next) => {
+    try {
+      const decision = req.body?.decision;
+      if (decision !== "UPHELD" && decision !== "REJECTED") {
+        return res.status(400).json({ error: "decision must be UPHELD or REJECTED" });
+      }
+      const result = await store.resolveObjection(req.params.objectionId, decision, req.traceId);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
     const message = err instanceof Error ? err.message : String(err);
     log("payments", "error", { traceId: req.traceId, message });

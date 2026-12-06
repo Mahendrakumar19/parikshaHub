@@ -5,7 +5,9 @@ import { enqueueOutbox, getPool, STREAMS, withTransaction } from "@parikshahub/s
 export interface SheetRecord {
   sheetId: string;
   applicantId: string;
+  shiftId?: string;
   answers: Record<string, string>;
+  corrupt?: boolean;
 }
 
 export function batchHash(chunks: Buffer[]): string {
@@ -139,17 +141,19 @@ export class PgIngestStore {
       }
 
       for (const s of sheets) {
-        await client.query(
-          `INSERT INTO sheets (sheet_id, applicant_id, batch_upload_id, answers)
-           VALUES ($1, $2, $3, $4::jsonb)
-           ON CONFLICT (sheet_id) DO NOTHING`,
-          [s.sheetId, s.applicantId, uploadId, JSON.stringify(s.answers)]
-        );
+        if (!s.corrupt) {
+          await client.query(
+            `INSERT INTO sheets (sheet_id, applicant_id, batch_upload_id, shift_id, answers)
+             VALUES ($1, $2, $3, $4, $5::jsonb)
+             ON CONFLICT (sheet_id) DO NOTHING`,
+            [s.sheetId, s.applicantId, uploadId, s.shiftId ?? "SHIFT-1", JSON.stringify(s.answers ?? {})]
+          );
+        }
         await enqueueOutbox(
           client,
           STREAMS.SCORING,
           "SheetScoreRequested",
-          { sheetId: s.sheetId, applicantId: s.applicantId, uploadId },
+          { sheetId: s.sheetId, applicantId: s.applicantId, uploadId, corrupt: Boolean(s.corrupt) },
           traceId
         );
       }

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { score, rescoreAll } from "./rescore.js";
+import { score, rescoreAll, computeNormalisedMap } from "./rescore.js";
 
 const oldKey = { Q1: ["A"], Q2: ["B"], Q3: ["C"] };
 const newKey = { Q1: ["A"], Q2: ["D"], Q3: [] }; // Q2 answer changed, Q3 dropped
@@ -18,4 +18,18 @@ test("scenario 10: only affected sheets get a new revision, numbers increase", (
   const changed = rescoreAll(sheets, newKey, 2);
   assert.ok(changed.every(m => m.revision === 2 && m.keyVersion === 2));
   assert.ok(changed.some(m => m.sheetId === "S1"));
+});
+
+test("normalisation: scales shift z-score to overall mean and sd rounded to 2dp", () => {
+  const map = computeNormalisedMap([
+    { sheetId: "A1", shiftId: "S1", raw: 10 },
+    { sheetId: "A2", shiftId: "S1", raw: 20 },
+    { sheetId: "B1", shiftId: "S2", raw: 30 },
+    { sheetId: "B2", shiftId: "S2", raw: 40 },
+  ]);
+  // Both shifts have symmetric z-scores (-1 and +1), overall mean = 25, sd = sqrt(125) = 11.18
+  assert.equal(map.get("A1"), map.get("B1"));
+  assert.equal(map.get("A2"), map.get("B2"));
+  assert.equal(map.get("A1"), 13.82);
+  assert.equal(map.get("A2"), 36.18);
 });
