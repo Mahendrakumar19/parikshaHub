@@ -14,6 +14,7 @@ export interface Applicant {
   applicationTime: number; // epoch ms
   districtPrefs: string[]; // up to 3, in order
   needsGroundFloor: boolean;
+  dob?: string;
 }
 
 export interface Allocation {

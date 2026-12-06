@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { score, rescoreAll, computeNormalisedMap } from "./rescore.js";
+import { parseSheetScorePayload } from "./process.js";
 
 const oldKey = { Q1: ["A"], Q2: ["B"], Q3: ["C"] };
 const newKey = { Q1: ["A"], Q2: ["D"], Q3: [] }; // Q2 answer changed, Q3 dropped
@@ -32,4 +33,11 @@ test("normalisation: scales shift z-score to overall mean and sd rounded to 2dp"
   assert.equal(map.get("A2"), map.get("B2"));
   assert.equal(map.get("A1"), 13.82);
   assert.equal(map.get("A2"), 36.18);
+});
+
+test("scenario 17: dual-version parser handles v1 and v2 SheetScoreRequested shapes", () => {
+  const v1 = parseSheetScorePayload({ sheetId: "S1", applicantId: "A1", corrupt: false });
+  const v2 = parseSheetScorePayload({ sheet: { id: "S2", candidateId: "A2" }, flags: { corrupt: true } });
+  assert.deepEqual(v1, { sheetId: "S1", applicantId: "A1", corrupt: false, shapeVersion: 1 });
+  assert.deepEqual(v2, { sheetId: "S2", applicantId: "A2", corrupt: true, shapeVersion: 2 });
 });

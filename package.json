@@ -14,7 +14,9 @@
     "workers/notifications",
     "simulators/payment-gateway",
     "simulators/scanning-hub",
-    "simulators/notification-vendors"
+    "simulators/notification-vendors",
+    "simulators/department-webhook",
+    "apps/web"
   ],
   "scripts": {
     "migrate": "npm --workspace=@parikshahub/shared run migrate",

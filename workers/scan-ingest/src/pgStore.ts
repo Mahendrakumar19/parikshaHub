@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type pg from "pg";
-import { enqueueOutbox, getPool, STREAMS, withTransaction } from "@parikshahub/shared";
+import { enqueueOutbox, getPool, putObject, STREAMS, withTransaction } from "@parikshahub/shared";
 
 export interface SheetRecord {
   sheetId: string;
@@ -8,6 +8,7 @@ export interface SheetRecord {
   shiftId?: string;
   answers: Record<string, string>;
   corrupt?: boolean;
+  unreadable?: boolean;
 }
 
 export function batchHash(chunks: Buffer[]): string {
@@ -140,7 +141,21 @@ export class PgIngestStore {
         // Raw binary chunks (e.g. non-JSON test payload) are still tracked as accepted batch
       }
 
+      const batchObjectRef = await putObject(`scan-batches/${uploadId}.json`, Buffer.concat(ordered));
+
+      let readableCount = 0;
+      let manualReviewCount = 0;
       for (const s of sheets) {
+        if (s.unreadable) {
+          await client.query(
+            `INSERT INTO manual_review_sheets (sheet_id, applicant_id, shift_id, batch_upload_id, raw_image_key, reason, status)
+             VALUES ($1, $2, $3, $4, $5, 'UNREADABLE_OMR', 'PENDING')
+             ON CONFLICT (sheet_id) DO NOTHING`,
+            [s.sheetId, s.applicantId, s.shiftId ?? "SHIFT-1", uploadId, batchObjectRef]
+          );
+          manualReviewCount++;
+          continue;
+        }
         if (!s.corrupt) {
           await client.query(
             `INSERT INTO sheets (sheet_id, applicant_id, batch_upload_id, shift_id, answers)
@@ -148,6 +163,7 @@ export class PgIngestStore {
              ON CONFLICT (sheet_id) DO NOTHING`,
             [s.sheetId, s.applicantId, uploadId, s.shiftId ?? "SHIFT-1", JSON.stringify(s.answers ?? {})]
           );
+          readableCount++;
         }
         await enqueueOutbox(
           client,
@@ -162,7 +178,7 @@ export class PgIngestStore {
         client,
         STREAMS.SCAN_INGEST,
         "BatchIngested",
-        { uploadId, batchHash: hash, sheetsCount: sheets.length },
+        { uploadId, batchHash: hash, sheetsCount: sheets.length, readableCount, manualReviewCount, objectRef: batchObjectRef },
         traceId
       );
 

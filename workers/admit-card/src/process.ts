@@ -4,6 +4,7 @@ import {
   createRedisClient,
   enqueueOutbox,
   log,
+  putObject,
   runMigrations,
   runStreamConsumer,
   startOutboxRelay,
@@ -66,6 +67,10 @@ export async function handleAdmitCardMessage(msg: StreamEnvelope): Promise<void>
     const nextVersion = existing.rows.length > 0 ? existing.rows[0].card_version + 1 : 1;
     const qrToken = makeQrToken(applicantId, centreId, nextVersion);
     const cardPayload = `card-${applicantId}-${centreId ?? "NONE"}-v${nextVersion}`;
+    const objectRef = await putObject(
+      `admit-cards/${applicantId}-v${nextVersion}.txt`,
+      JSON.stringify({ applicantId, centreId, cardVersion: nextVersion, qrToken, cardPayload })
+    );
 
     await client.query(
       `INSERT INTO admit_cards (applicant_id, centre_id, card_version, qr_token, payload, valid, trace_id)
@@ -78,7 +83,7 @@ export async function handleAdmitCardMessage(msg: StreamEnvelope): Promise<void>
          valid = true,
          trace_id = EXCLUDED.trace_id,
          updated_at = now()`,
-      [applicantId, centreId, nextVersion, qrToken, cardPayload, msg.traceId]
+      [applicantId, centreId, nextVersion, qrToken, `${cardPayload}|${objectRef}`, msg.traceId]
     );
 
     await client.query(

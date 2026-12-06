@@ -9,6 +9,7 @@ export const STREAMS = {
   SCAN_INGEST: "stream:scan-ingest",
   SCORING: "stream:scoring",
   NOTIFICATIONS: "stream:notifications",
+  DEPARTMENT_WEBHOOKS: "stream:department-webhooks",
 } as const;
 
 export function dlqStream(stream: string): string {
@@ -59,6 +60,7 @@ export interface StreamEnvelope {
   id: string;
   stream: string;
   eventType: string;
+  version: number;
   payload: Record<string, unknown>;
   traceId: string;
   attempt: number;
@@ -70,7 +72,8 @@ export async function publishStreamMessage(
   eventType: string,
   payload: Record<string, unknown>,
   traceId = "no-trace",
-  attempt = 0
+  attempt = 0,
+  version = 1
 ): Promise<string> {
   if (await supportsRedisStreams(redis)) {
     const id = await redis.xadd(
@@ -78,6 +81,8 @@ export async function publishStreamMessage(
       "*",
       "eventType",
       eventType,
+      "version",
+      String(version),
       "payload",
       JSON.stringify(payload),
       "traceId",
@@ -91,7 +96,7 @@ export async function publishStreamMessage(
   const id = randomUUID();
   await redis.lpush(
     `list:${stream}`,
-    JSON.stringify({ id, eventType, payload, traceId, attempt })
+    JSON.stringify({ id, eventType, version, payload, traceId, attempt })
   );
   return id;
 }
@@ -103,6 +108,7 @@ function parseFields(fields: string[]): Omit<StreamEnvelope, "id" | "stream"> {
   }
   return {
     eventType: map.eventType ?? "unknown",
+    version: Number(map.version ?? "1"),
     payload: map.payload ? JSON.parse(map.payload) : {},
     traceId: map.traceId ?? "no-trace",
     attempt: Number(map.attempt ?? "0"),
@@ -135,7 +141,7 @@ async function handleFailure(
   if (nextAttempt <= maxRetries) {
     const backoff = baseBackoffMs * Math.pow(2, env.attempt);
     await new Promise(r => setTimeout(r, backoff));
-    await publishStreamMessage(redis, streamName, env.eventType, env.payload, env.traceId, nextAttempt);
+    await publishStreamMessage(redis, streamName, env.eventType, env.payload, env.traceId, nextAttempt, env.version);
   } else {
     await publishStreamMessage(
       redis,
@@ -143,7 +149,8 @@ async function handleFailure(
       env.eventType,
       { ...env.payload, error: errMsg, originalStream: streamName, originalId: env.id },
       env.traceId,
-      nextAttempt
+      nextAttempt,
+      env.version
     );
     if (onDlq) {
       await onDlq(env, errMsg);
@@ -223,8 +230,8 @@ export async function runStreamConsumer(opts: ConsumerOptions): Promise<void> {
         const raw = await redis.rpoplpush(`list:${stream}`, `inflight:${stream}:${group}`);
         if (!raw) continue;
         processedAny = true;
-        const parsed = JSON.parse(raw) as Omit<StreamEnvelope, "stream">;
-        const env: StreamEnvelope = { ...parsed, stream };
+        const parsed = JSON.parse(raw) as Partial<StreamEnvelope> & Omit<StreamEnvelope, "stream" | "version">;
+        const env: StreamEnvelope = { ...parsed, version: parsed.version ?? 1, stream };
         try {
           await handler(env);
         } catch (err) {

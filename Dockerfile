@@ -14,6 +14,8 @@ COPY workers/notifications/package.json workers/notifications/
 COPY simulators/payment-gateway/package.json simulators/payment-gateway/
 COPY simulators/scanning-hub/package.json simulators/scanning-hub/
 COPY simulators/notification-vendors/package.json simulators/notification-vendors/
+COPY simulators/department-webhook/package.json simulators/department-webhook/
+COPY apps/web/package.json apps/web/
 
 RUN npm ci
 
@@ -21,3 +23,4 @@ COPY packages ./packages
 COPY services ./services
 COPY workers ./workers
 COPY simulators ./simulators
+COPY apps ./apps

@@ -110,6 +110,14 @@ export function buildApp(store = new PgAllocationStore()) {
     }
   });
 
+  app.get("/admit-cards/progress", async (_req, res, next) => {
+    try {
+      res.json(await store.getAdmitCardProgress());
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.get("/admit-cards/verify-qr", async (req, res, next) => {
     try {
       const token = String(req.query.token ?? "");

@@ -21,6 +21,14 @@ services:
       timeout: 3s
       retries: 10
 
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin}
+    ports: ["9000:9000", "9001:9001"]
+
   payments:
     build: .
     command: ["npm", "--workspace=payments", "start"]
@@ -146,3 +154,15 @@ services:
         condition: service_healthy
       notification-vendors-sim:
         condition: service_started
+
+  department-webhook-sim:
+    build: .
+    command: ["npm", "--workspace=department-webhook-sim", "start"]
+    environment:
+      DEPT_SIM_PORT: "3010"
+    ports: ["3010:3010"]
+
+  web:
+    build: .
+    command: ["npm", "--workspace=web", "run", "dev", "--", "--host", "0.0.0.0", "--port", "5173"]
+    ports: ["5173:5173"]

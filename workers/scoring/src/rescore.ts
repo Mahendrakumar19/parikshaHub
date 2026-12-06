@@ -7,16 +7,29 @@ export interface Mark {
   revision: number;
 }
 
-export function score(answers: Record<string, string>, key: Record<string, string[]>): number {
+export function scoreDetails(
+  answers: Record<string, string>,
+  key: Record<string, string[]>
+): { raw: number; wrongCount: number } {
   // Dropped questions are recorded with an empty accepted list and award +1 to all.
   let total = 0;
+  let wrongCount = 0;
   for (const [q, accepted] of Object.entries(key)) {
     if (accepted.length === 0) { total += 1; continue; }
     const a = answers[q];
     if (a === undefined || a === "") continue;
-    total += accepted.includes(a) ? 1 : -0.25;
+    if (accepted.includes(a)) {
+      total += 1;
+    } else {
+      total -= 0.25;
+      wrongCount += 1;
+    }
   }
-  return total;
+  return { raw: total, wrongCount };
+}
+
+export function score(answers: Record<string, string>, key: Record<string, string[]>): number {
+  return scoreDetails(answers, key).raw;
 }
 
 export function rescoreAll(

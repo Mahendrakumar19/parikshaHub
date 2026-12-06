@@ -1,7 +1,8 @@
+import { createHmac } from "node:crypto";
 import type pg from "pg";
 import type { Redis } from "ioredis";
 import { enqueueOutbox, getCurrentTimeMs, getPool, setSimulatedTime, STREAMS, withTransaction } from "@parikshahub/shared";
-import { computeNormalisedMap, score } from "./rescore.js";
+import { computeNormalisedMap, scoreDetails } from "./rescore.js";
 
 export class PgScoringStore {
   constructor(private pool: pg.Pool = getPool(), private redis?: Redis) {}
@@ -26,16 +27,18 @@ export class PgScoringStore {
       shift_id: string;
       raw: number;
       normalised: number | null;
+      wrong_count: number;
       key_version: number;
       normalisation_version: number;
       revision: number;
       reason: string;
     }>(
       `SELECT DISTINCT ON (s.applicant_id)
-         s.applicant_id, m.sheet_id, s.shift_id, m.raw, m.normalised,
+         s.applicant_id, m.sheet_id, s.shift_id, m.raw, m.normalised, m.wrong_count,
          m.key_version, m.normalisation_version, m.revision, m.reason
        FROM sheets s
        JOIN marks m ON m.sheet_id = s.sheet_id
+       WHERE s.flagged_reason IS NULL
        ORDER BY s.applicant_id, m.revision DESC`
     );
 
@@ -64,15 +67,16 @@ export class PgScoringStore {
 
       await client.query(
         `INSERT INTO published_results (
-           applicant_id, sheet_id, shift_id, raw, normalised,
+           applicant_id, sheet_id, shift_id, raw, normalised, wrong_count,
            key_version, normalisation_version, revision, reason, revisions_history, updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, now())
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, now())
          ON CONFLICT (applicant_id) DO UPDATE SET
            sheet_id = EXCLUDED.sheet_id,
            shift_id = EXCLUDED.shift_id,
            raw = EXCLUDED.raw,
            normalised = EXCLUDED.normalised,
+           wrong_count = EXCLUDED.wrong_count,
            key_version = EXCLUDED.key_version,
            normalisation_version = EXCLUDED.normalisation_version,
            revision = EXCLUDED.revision,
@@ -85,6 +89,7 @@ export class PgScoringStore {
           r.shift_id,
           r.raw,
           r.normalised ?? r.raw,
+          r.wrong_count,
           r.key_version,
           r.normalisation_version,
           r.revision,
@@ -102,6 +107,7 @@ export class PgScoringStore {
             shiftId: r.shift_id,
             raw: r.raw,
             normalised: r.normalised ?? r.raw,
+            wrongCount: r.wrong_count,
             keyVersion: r.key_version,
             normalisationVersion: r.normalisation_version,
             revision: r.revision,
@@ -120,11 +126,26 @@ export class PgScoringStore {
         applicant_id: string;
         shift_id: string;
         answers: Record<string, string>;
+        flagged_reason: string | null;
       }>(
-        `SELECT sheet_id, applicant_id, shift_id, answers FROM sheets WHERE sheet_id = $1`,
+        `SELECT sheet_id, applicant_id, shift_id, answers, flagged_reason FROM sheets WHERE sheet_id = $1`,
         [sheetId]
       );
       if (sheetRes.rows.length === 0) return false;
+      const sheet = sheetRes.rows[0];
+
+      // Scenario 15: Check attendance before scoring
+      const attRes = await client.query<{ status: string }>(
+        `SELECT status FROM attendance WHERE applicant_id = $1`,
+        [sheet.applicant_id]
+      );
+      if (attRes.rows[0]?.status === "ABSENT") {
+        await client.query(
+          `UPDATE sheets SET flagged_reason = 'ABSENT_CONFLICT' WHERE sheet_id = $1`,
+          [sheetId]
+        );
+        return false;
+      }
 
       const keyRes = await client.query<{ key_version: number; key_data: Record<string, string[]> }>(
         `SELECT key_version, key_data FROM answer_keys ORDER BY key_version DESC LIMIT 1`
@@ -133,14 +154,14 @@ export class PgScoringStore {
         throw new Error("no answer key configured yet");
       }
       const latestKey = keyRes.rows[0];
-      const raw = score(sheetRes.rows[0].answers, latestKey.key_data);
+      const { raw, wrongCount } = scoreDetails(sheet.answers, latestKey.key_data);
 
       const ins = await client.query(
-        `INSERT INTO marks (sheet_id, raw, normalised, key_version, normalisation_version, revision, reason, trace_id)
-         VALUES ($1, $2, $2, $3, 1, 1, 'Initial scoring', $4)
+        `INSERT INTO marks (sheet_id, raw, normalised, wrong_count, key_version, normalisation_version, revision, reason, trace_id)
+         VALUES ($1, $2, $2, $3, $4, 1, 1, 'Initial scoring', $5)
          ON CONFLICT (sheet_id, revision) DO NOTHING
          RETURNING id`,
-        [sheetId, raw, latestKey.key_version, traceId ?? null]
+        [sheetId, raw, wrongCount, latestKey.key_version, traceId ?? null]
       );
 
       if (ins.rows.length > 0) {
@@ -198,13 +219,15 @@ export class PgScoringStore {
       shift_id: string;
       answers: Record<string, string>;
       raw: number;
+      wrong_count: number;
       key_version: number;
       revision: number;
     }>(
       `SELECT DISTINCT ON (s.sheet_id)
-         s.sheet_id, s.shift_id, s.answers, m.raw, m.key_version, m.revision
+         s.sheet_id, s.shift_id, s.answers, m.raw, m.wrong_count, m.key_version, m.revision
        FROM sheets s
        JOIN marks m ON m.sheet_id = s.sheet_id
+       WHERE s.flagged_reason IS NULL
        ORDER BY s.sheet_id, m.revision DESC`
     );
 
@@ -216,29 +239,29 @@ export class PgScoringStore {
       `SELECT s.sheet_id, s.shift_id, s.answers
        FROM sheets s
        LEFT JOIN marks m ON m.sheet_id = s.sheet_id
-       WHERE m.id IS NULL
+       WHERE m.id IS NULL AND s.flagged_reason IS NULL
        ORDER BY s.sheet_id`
     );
 
-    const candidates: { sheetId: string; shiftId: string; raw: number; revision: number }[] = [];
+    const candidates: { sheetId: string; shiftId: string; raw: number; wrongCount: number; revision: number }[] = [];
     const allForNorm: { sheetId: string; shiftId: string; raw: number }[] = [];
 
     for (const u of unscored.rows) {
-      const r = score(u.answers, newKey);
-      candidates.push({ sheetId: u.sheet_id, shiftId: u.shift_id, raw: r, revision: 1 });
-      allForNorm.push({ sheetId: u.sheet_id, shiftId: u.shift_id, raw: r });
+      const det = scoreDetails(u.answers, newKey);
+      candidates.push({ sheetId: u.sheet_id, shiftId: u.shift_id, raw: det.raw, wrongCount: det.wrongCount, revision: 1 });
+      allForNorm.push({ sheetId: u.sheet_id, shiftId: u.shift_id, raw: det.raw });
     }
     for (const row of latestMarks.rows) {
-      const nextRaw = score(row.answers, newKey);
-      // Skip if this keyVersion already produced this exact revision (resume-safe!)
-      if (row.key_version !== keyVersion && nextRaw !== Number(row.raw)) {
+      const det = scoreDetails(row.answers, newKey);
+      if (row.key_version !== keyVersion && det.raw !== Number(row.raw)) {
         candidates.push({
           sheetId: row.sheet_id,
           shiftId: row.shift_id,
-          raw: nextRaw,
+          raw: det.raw,
+          wrongCount: det.wrongCount,
           revision: row.revision + 1,
         });
-        allForNorm.push({ sheetId: row.sheet_id, shiftId: row.shift_id, raw: nextRaw });
+        allForNorm.push({ sheetId: row.sheet_id, shiftId: row.shift_id, raw: det.raw });
       } else {
         allForNorm.push({ sheetId: row.sheet_id, shiftId: row.shift_id, raw: Number(row.raw) });
       }
@@ -247,7 +270,6 @@ export class PgScoringStore {
     const normMap = computeNormalisedMap(allForNorm);
     let updated = 0;
 
-    // Insert per-sheet so a mid-batch crash preserves already-completed rows and resumes cleanly
     for (let i = 0; i < candidates.length; i++) {
       if (
         opts.simulateCrashAfter !== undefined &&
@@ -259,14 +281,15 @@ export class PgScoringStore {
 
       const ns = candidates[i];
       const res = await this.pool.query(
-        `INSERT INTO marks (sheet_id, raw, normalised, key_version, normalisation_version, revision, reason, trace_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        `INSERT INTO marks (sheet_id, raw, normalised, wrong_count, key_version, normalisation_version, revision, reason, trace_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (sheet_id, revision) DO NOTHING
          RETURNING id`,
         [
           ns.sheetId,
           ns.raw,
           normMap.get(ns.sheetId) ?? ns.raw,
+          ns.wrongCount,
           keyVersion,
           keyVersion,
           ns.revision,
@@ -289,6 +312,290 @@ export class PgScoringStore {
     });
 
     return { updated, normVersion: keyVersion };
+  }
+
+  // Scenario 8: Manual review queue
+  async getReviewQueue() {
+    const { rows } = await this.pool.query(
+      `SELECT sheet_id, applicant_id, shift_id, batch_upload_id, raw_image_key, reason, status, created_at
+       FROM manual_review_sheets ORDER BY created_at ASC`
+    );
+    return rows;
+  }
+
+  async resolveReviewSheet(sheetId: string, answers: Record<string, string>, traceId?: string) {
+    return withTransaction(async client => {
+      const res = await client.query<{
+        sheet_id: string;
+        applicant_id: string;
+        shift_id: string;
+        batch_upload_id: string | null;
+      }>(
+        `UPDATE manual_review_sheets
+         SET status = 'RESOLVED', resolved_answers = $2::jsonb, resolved_at = now()
+         WHERE sheet_id = $1
+         RETURNING sheet_id, applicant_id, shift_id, batch_upload_id`,
+        [sheetId, JSON.stringify(answers)]
+      );
+      if (res.rows.length === 0) throw new Error(`review sheet ${sheetId} not found`);
+      const r = res.rows[0];
+      await client.query(
+        `INSERT INTO sheets (sheet_id, applicant_id, batch_upload_id, shift_id, answers)
+         VALUES ($1, $2, $3, $4, $5::jsonb)
+         ON CONFLICT (sheet_id) DO UPDATE SET answers = EXCLUDED.answers`,
+        [r.sheet_id, r.applicant_id, r.batch_upload_id, r.shift_id, JSON.stringify(answers)]
+      );
+      await enqueueOutbox(
+        client,
+        STREAMS.SCORING,
+        "SheetScoreRequested",
+        { sheetId: r.sheet_id, applicantId: r.applicant_id, uploadId: r.batch_upload_id },
+        traceId
+      );
+      return { resolved: true, sheetId };
+    });
+  }
+
+  async getReadiness() {
+    const revRes = await this.pool.query<{ c: string }>(
+      `SELECT COUNT(*) AS c FROM manual_review_sheets WHERE status = 'PENDING'`
+    );
+    const unRes = await this.pool.query<{ c: string }>(
+      `SELECT COUNT(*) AS c
+       FROM sheets s LEFT JOIN marks m ON m.sheet_id = s.sheet_id
+       WHERE m.id IS NULL AND s.flagged_reason IS NULL`
+    );
+    const pendingManualReview = Number(revRes.rows[0].c);
+    const unscoredSheets = Number(unRes.rows[0].c);
+    return {
+      pendingManualReview,
+      unscoredSheets,
+      readyToPublish: pendingManualReview === 0 && unscoredSheets === 0,
+    };
+  }
+
+  // Scenario 15: Offline centre attendance (may arrive late / out of order)
+  async ingestAttendance(
+    records: { applicantId: string; centreId: string; shiftId?: string; status: "PRESENT" | "ABSENT" }[]
+  ) {
+    return withTransaction(async client => {
+      let flaggedSheets = 0;
+      for (const rec of records) {
+        await client.query(
+          `INSERT INTO attendance (applicant_id, centre_id, shift_id, status)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (applicant_id) DO UPDATE SET
+             centre_id = EXCLUDED.centre_id,
+             shift_id = EXCLUDED.shift_id,
+             status = EXCLUDED.status,
+             recorded_at = now()`,
+          [rec.applicantId, rec.centreId, rec.shiftId ?? "SHIFT-1", rec.status]
+        );
+        if (rec.status === "ABSENT") {
+          const fl = await client.query(
+            `UPDATE sheets SET flagged_reason = 'ABSENT_CONFLICT'
+             WHERE applicant_id = $1 AND flagged_reason IS NULL
+             RETURNING sheet_id`,
+            [rec.applicantId]
+          );
+          flaggedSheets += fl.rows.length;
+          await client.query(`DELETE FROM published_results WHERE applicant_id = $1`, [rec.applicantId]);
+          if (this.redis) await this.redis.del(`result:${rec.applicantId}`);
+        }
+      }
+      return { recorded: records.length, flaggedSheets };
+    });
+  }
+
+  // Scenario 18: Rebuildable merit list (normalised DESC, wrong_count ASC, dob ASC, applicant_id ASC)
+  async rebuildMeritList() {
+    return withTransaction(async client => {
+      const { rows } = await client.query<{
+        applicant_id: string;
+        shift_id: string;
+        normalised: number;
+        wrong_count: number;
+        dob: string;
+        revision: number;
+      }>(
+        `SELECT DISTINCT ON (s.applicant_id)
+           s.applicant_id, s.shift_id, COALESCE(m.normalised, m.raw) AS normalised,
+           m.wrong_count, COALESCE(ap.dob, '1998-01-01') AS dob, m.revision
+         FROM sheets s
+         JOIN marks m ON m.sheet_id = s.sheet_id
+         LEFT JOIN applicants ap ON ap.id = s.applicant_id
+         WHERE s.flagged_reason IS NULL
+         ORDER BY s.applicant_id, m.revision DESC`
+      );
+
+      const sorted = [...rows].sort((a, b) => {
+        if (b.normalised !== a.normalised) return b.normalised - a.normalised;
+        if (a.wrong_count !== b.wrong_count) return a.wrong_count - b.wrong_count;
+        const dobCmp = a.dob.localeCompare(b.dob);
+        if (dobCmp !== 0) return dobCmp;
+        return a.applicant_id.localeCompare(b.applicant_id);
+      });
+
+      await client.query(`DELETE FROM merit_list`);
+      for (let i = 0; i < sorted.length; i++) {
+        const r = sorted[i];
+        await client.query(
+          `INSERT INTO merit_list (rank, applicant_id, shift_id, normalised, wrong_count, dob, revision)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [i + 1, r.applicant_id, r.shift_id, r.normalised, r.wrong_count, r.dob, r.revision]
+        );
+      }
+      return this.getMeritList(client);
+    });
+  }
+
+  async deleteMeritList() {
+    await this.pool.query(`DELETE FROM merit_list`);
+    return { deleted: true };
+  }
+
+  async getMeritList(client?: pg.PoolClient) {
+    const q = client ?? this.pool;
+    const { rows } = await q.query(
+      `SELECT rank, applicant_id AS "applicantId", shift_id AS "shiftId",
+              normalised, wrong_count AS "wrongCount", dob, revision
+       FROM merit_list ORDER BY rank ASC`
+    );
+    return rows;
+  }
+
+  // Scenario 14: Register department, fix shift normalisation, sign & deliver webhooks
+  async registerDepartment(deptId: string, name: string, webhookUrl: string, secret: string) {
+    await this.pool.query(
+      `INSERT INTO departments (dept_id, name, webhook_url, secret)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (dept_id) DO UPDATE SET name = EXCLUDED.name, webhook_url = EXCLUDED.webhook_url, secret = EXCLUDED.secret`,
+      [deptId, name, webhookUrl, secret]
+    );
+  }
+
+  async fixShiftNormalisation(shiftId: string, adjustment: number, reason: string, traceId?: string) {
+    const revData = await withTransaction(async client => {
+      const latestMarks = await client.query<{
+        sheet_id: string;
+        shift_id: string;
+        raw: number;
+        normalised: number | null;
+        wrong_count: number;
+        key_version: number;
+        normalisation_version: number;
+        revision: number;
+      }>(
+        `SELECT DISTINCT ON (s.sheet_id)
+           s.sheet_id, s.shift_id, m.raw, m.normalised, m.wrong_count,
+           m.key_version, m.normalisation_version, m.revision
+         FROM sheets s
+         JOIN marks m ON m.sheet_id = s.sheet_id
+         WHERE s.flagged_reason IS NULL
+         ORDER BY s.sheet_id, m.revision DESC`
+      );
+
+      let newRev = 2;
+      for (const m of latestMarks.rows) {
+        if (m.shift_id !== shiftId) continue;
+        const nextNorm = Number(((m.normalised ?? m.raw) + adjustment).toFixed(2));
+        newRev = m.revision + 1;
+        await client.query(
+          `INSERT INTO marks (sheet_id, raw, normalised, wrong_count, key_version, normalisation_version, revision, reason, trace_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           ON CONFLICT (sheet_id, revision) DO NOTHING`,
+          [
+            m.sheet_id,
+            m.raw,
+            nextNorm,
+            m.wrong_count,
+            m.key_version,
+            m.normalisation_version + 1,
+            newRev,
+            reason,
+            traceId ?? null,
+          ]
+        );
+      }
+
+      await this.syncReadModel(client);
+      return { newRev };
+    });
+
+    const merit = await this.rebuildMeritList();
+    const depts = await this.pool.query<{ dept_id: string; webhook_url: string; secret: string }>(
+      `SELECT dept_id, webhook_url, secret FROM departments ORDER BY dept_id`
+    );
+
+    for (const d of depts.rows) {
+      const bodyObj = { deptId: d.dept_id, revision: revData.newRev, reason, merit };
+      const rawJson = JSON.stringify(bodyObj);
+      await this.pool.query(
+        `INSERT INTO department_deliveries (dept_id, revision, payload, signature, status)
+         VALUES ($1, $2, $3::jsonb, 'pending-sign', 'PENDING')
+         ON CONFLICT (dept_id, revision) DO NOTHING`,
+        [d.dept_id, revData.newRev, rawJson]
+      );
+      await this.pool.query(
+        `INSERT INTO outbox (stream, event_type, payload, trace_id)
+         VALUES ($1, 'DepartmentNotify', $2::jsonb, $3)`,
+        [STREAMS.DEPARTMENT_WEBHOOKS, JSON.stringify({ deptId: d.dept_id, revision: revData.newRev }), traceId ?? null]
+      );
+    }
+
+    return { revision: revData.newRev, meritCount: merit.length, departmentsQueued: depts.rows.length };
+  }
+
+  async deliverPendingWebhooks(): Promise<{ delivered: number; failed: number }> {
+    const { rows } = await this.pool.query<{
+      id: string;
+      dept_id: string;
+      revision: number;
+      payload: unknown;
+      webhook_url: string;
+      secret: string;
+    }>(
+      `SELECT dd.id, dd.dept_id, dd.revision, dd.payload, d.webhook_url, d.secret
+       FROM department_deliveries dd
+       JOIN departments d ON d.dept_id = dd.dept_id
+       WHERE dd.status != 'DELIVERED'
+       ORDER BY dd.id ASC`
+    );
+
+    let delivered = 0;
+    let failed = 0;
+    for (const row of rows) {
+      const rawBody = JSON.stringify(row.payload);
+      const signature = createHmac("sha256", row.secret).update(rawBody).digest("hex");
+      try {
+        const res = await fetch(row.webhook_url, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-parikshahub-signature": signature,
+          },
+          body: rawBody,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await this.pool.query(
+          `UPDATE department_deliveries
+           SET status = 'DELIVERED', signature = $2, attempts = attempts + 1, delivered_at = now(), last_error = NULL
+           WHERE id = $1`,
+          [row.id, signature]
+        );
+        delivered++;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.pool.query(
+          `UPDATE department_deliveries
+           SET status = 'FAILED', signature = $2, attempts = attempts + 1, last_error = $3
+           WHERE id = $1`,
+          [row.id, signature, msg]
+        );
+        failed++;
+      }
+    }
+    return { delivered, failed };
   }
 
   async recordDlqAlert(stream: string, eventType: string, payload: unknown, error: string, traceId?: string) {
@@ -343,6 +650,7 @@ export class PgScoringStore {
       shift_id: string;
       raw: number;
       normalised: number;
+      wrong_count: number;
       key_version: number;
       normalisation_version: number;
       revision: number;
@@ -350,7 +658,7 @@ export class PgScoringStore {
       revisions_history: unknown[];
       updated_at: string;
     }>(
-      `SELECT applicant_id, sheet_id, shift_id, raw, normalised, key_version,
+      `SELECT applicant_id, sheet_id, shift_id, raw, normalised, wrong_count, key_version,
               normalisation_version, revision, reason, revisions_history, updated_at
        FROM published_results
        WHERE applicant_id = $1`,
@@ -367,6 +675,7 @@ export class PgScoringStore {
         shiftId: r.shift_id,
         raw: r.raw,
         normalised: r.normalised,
+        wrongCount: r.wrong_count,
         keyVersion: r.key_version,
         normalisationVersion: r.normalisation_version,
         revision: r.revision,

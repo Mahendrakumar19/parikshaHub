@@ -26,13 +26,14 @@ export class PgAllocationStore {
     await withTransaction(async client => {
       for (const a of applicants) {
         await client.query(
-          `INSERT INTO applicants (id, application_time, district_prefs, needs_ground_floor)
-           VALUES ($1, $2, $3::jsonb, $4)
+          `INSERT INTO applicants (id, application_time, district_prefs, needs_ground_floor, dob)
+           VALUES ($1, $2, $3::jsonb, $4, $5)
            ON CONFLICT (id) DO UPDATE SET
              application_time = EXCLUDED.application_time,
              district_prefs = EXCLUDED.district_prefs,
-             needs_ground_floor = EXCLUDED.needs_ground_floor`,
-          [a.id, a.applicationTime, JSON.stringify(a.districtPrefs), a.needsGroundFloor]
+             needs_ground_floor = EXCLUDED.needs_ground_floor,
+             dob = EXCLUDED.dob`,
+          [a.id, a.applicationTime, JSON.stringify(a.districtPrefs), a.needsGroundFloor, a.dob ?? "1998-01-01"]
         );
       }
     });
@@ -63,13 +64,14 @@ export class PgAllocationStore {
       if (opts.applicants) {
         for (const a of opts.applicants) {
           await client.query(
-            `INSERT INTO applicants (id, application_time, district_prefs, needs_ground_floor)
-             VALUES ($1, $2, $3::jsonb, $4)
+            `INSERT INTO applicants (id, application_time, district_prefs, needs_ground_floor, dob)
+             VALUES ($1, $2, $3::jsonb, $4, $5)
              ON CONFLICT (id) DO UPDATE SET
                application_time = EXCLUDED.application_time,
                district_prefs = EXCLUDED.district_prefs,
-               needs_ground_floor = EXCLUDED.needs_ground_floor`,
-            [a.id, a.applicationTime, JSON.stringify(a.districtPrefs), a.needsGroundFloor]
+               needs_ground_floor = EXCLUDED.needs_ground_floor,
+               dob = EXCLUDED.dob`,
+            [a.id, a.applicationTime, JSON.stringify(a.districtPrefs), a.needsGroundFloor, a.dob ?? "1998-01-01"]
           );
         }
       }
@@ -250,53 +252,90 @@ export class PgAllocationStore {
   }
 
   async getAdmitCardStatus(applicantId: string) {
-    const cardRes = await this.pool.query<{
-      applicant_id: string;
-      centre_id: string | null;
-      card_version: number;
-      qr_token: string;
-      payload: string;
-      updated_at: string;
-    }>(
-      `SELECT applicant_id, centre_id, card_version, qr_token, payload, updated_at
-       FROM admit_cards WHERE applicant_id = $1`,
-      [applicantId]
-    );
-    const jobRes = await this.pool.query<{
-      job_id: string;
-      status: string;
-      priority: boolean;
-      updated_at: string;
-    }>(
-      `SELECT job_id, status, priority, updated_at
-       FROM admit_card_jobs WHERE applicant_id = $1
-       ORDER BY updated_at DESC LIMIT 1`,
-      [applicantId]
-    );
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      const cardRes = await client.query<{
+        applicant_id: string;
+        centre_id: string | null;
+        card_version: number;
+        qr_token: string;
+        payload: string;
+        updated_at: string;
+      }>(
+        `SELECT applicant_id, centre_id, card_version, qr_token, payload, updated_at
+         FROM admit_cards WHERE applicant_id = $1`,
+        [applicantId]
+      );
+      const jobRes = await client.query<{
+        job_id: string;
+        status: string;
+        priority: boolean;
+        updated_at: string;
+      }>(
+        `SELECT job_id, status, priority, updated_at
+         FROM admit_card_jobs WHERE applicant_id = $1
+         ORDER BY updated_at DESC LIMIT 1`,
+        [applicantId]
+      );
 
-    if (cardRes.rows.length === 0 && jobRes.rows.length === 0) return null;
-    const card = cardRes.rows[0];
-    const job = jobRes.rows[0];
+      const statsRes = await client.query<{ total: string; done: string; pending: string }>(
+        `SELECT COUNT(*) AS total,
+                COUNT(*) FILTER (WHERE status = 'DONE') AS done,
+                COUNT(*) FILTER (WHERE status = 'PENDING') AS pending
+         FROM admit_card_jobs`
+      );
+      await client.query("COMMIT");
+
+      if (cardRes.rows.length === 0 && jobRes.rows.length === 0) return null;
+      const card = cardRes.rows[0];
+      const job = jobRes.rows[0];
+      const stats = statsRes.rows[0];
+      return {
+        applicantId,
+        status: card ? "READY" : job?.status ?? "PENDING",
+        batchProgress: {
+          totalJobs: Number(stats.total),
+          doneJobs: Number(stats.done),
+          pendingJobs: Number(stats.pending),
+        },
+        card: card
+          ? {
+              centreId: card.centre_id,
+              cardVersion: card.card_version,
+              qrToken: card.qr_token,
+              payload: card.payload,
+              updatedAt: card.updated_at,
+            }
+          : null,
+        latestJob: job
+          ? {
+              jobId: job.job_id,
+              status: job.status,
+              priority: job.priority,
+              updatedAt: job.updated_at,
+            }
+          : null,
+      };
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getAdmitCardProgress() {
+    const { rows } = await this.pool.query<{ total: string; done: string; pending: string }>(
+      `SELECT COUNT(*) AS total,
+              COUNT(*) FILTER (WHERE status = 'DONE') AS done,
+              COUNT(*) FILTER (WHERE status = 'PENDING') AS pending
+       FROM admit_card_jobs`
+    );
     return {
-      applicantId,
-      status: card ? "READY" : job?.status ?? "PENDING",
-      card: card
-        ? {
-            centreId: card.centre_id,
-            cardVersion: card.card_version,
-            qrToken: card.qr_token,
-            payload: card.payload,
-            updatedAt: card.updated_at,
-          }
-        : null,
-      latestJob: job
-        ? {
-            jobId: job.job_id,
-            status: job.status,
-            priority: job.priority,
-            updatedAt: job.updated_at,
-          }
-        : null,
+      totalJobs: Number(rows[0].total),
+      doneJobs: Number(rows[0].done),
+      pendingJobs: Number(rows[0].pending),
     };
   }
 
