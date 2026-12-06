@@ -2,16 +2,109 @@ services:
   postgres:
     image: postgres:16
     environment:
-      POSTGRES_USER: parikshahub
-      POSTGRES_PASSWORD: parikshahub
-      POSTGRES_DB: parikshahub
+      POSTGRES_USER: ${POSTGRES_USER:-parikshahub}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-parikshahub}
+      POSTGRES_DB: ${POSTGRES_DB:-parikshahub}
     ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U parikshahub -d parikshahub"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   redis:
     image: redis:7
     ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   payments:
-    build: ./services/payments
+    build: .
+    command: ["npm", "--workspace=payments", "start"]
+    environment:
+      DATABASE_URL: postgres://parikshahub:parikshahub@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      PAYMENTS_PORT: "3001"
     ports: ["3001:3001"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
   allocation:
-    build: ./services/allocation
+    build: .
+    command: ["npm", "--workspace=allocation", "start"]
+    environment:
+      DATABASE_URL: postgres://parikshahub:parikshahub@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      ALLOCATION_PORT: "3002"
     ports: ["3002:3002"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  admit-card:
+    build: .
+    command: ["npm", "--workspace=admit-card", "start"]
+    environment:
+      DATABASE_URL: postgres://parikshahub:parikshahub@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  scan-ingest:
+    build: .
+    command: ["npm", "--workspace=scan-ingest", "start"]
+    environment:
+      DATABASE_URL: postgres://parikshahub:parikshahub@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      SCAN_INGEST_PORT: "3005"
+    ports: ["3005:3005"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  scoring:
+    build: .
+    command: ["npm", "--workspace=scoring", "start"]
+    environment:
+      DATABASE_URL: postgres://parikshahub:parikshahub@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      SCORING_PORT: "3006"
+    ports: ["3006:3006"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  payment-gateway-sim:
+    build: .
+    command: ["npm", "--workspace=payment-gateway-sim", "start"]
+    environment:
+      GATEWAY_SIM_PORT: "3003"
+      PAYMENTS_URL: http://payments:3001
+    ports: ["3003:3003"]
+    depends_on:
+      - payments
+
+  scanning-hub-sim:
+    build: .
+    command: ["npm", "--workspace=scanning-hub-sim", "start"]
+    environment:
+      SCAN_HUB_SIM_PORT: "3004"
+      SCAN_INGEST_URL: http://scan-ingest:3005
+    ports: ["3004:3004"]
+    depends_on:
+      - scan-ingest

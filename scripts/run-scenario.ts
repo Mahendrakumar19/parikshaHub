@@ -1,0 +1,511 @@
+import assert from "node:assert/strict";
+import pg from "pg";
+import { Redis } from "ioredis";
+
+const PAYMENTS_URL = process.env.PAYMENTS_URL ?? "http://localhost:3001";
+const ALLOCATION_URL = process.env.ALLOCATION_URL ?? "http://localhost:3002";
+const GATEWAY_SIM_URL = process.env.GATEWAY_SIM_URL ?? "http://localhost:3003";
+const SCAN_HUB_SIM_URL = process.env.SCAN_HUB_SIM_URL ?? "http://localhost:3004";
+const SCAN_INGEST_URL = process.env.SCAN_INGEST_URL ?? "http://localhost:3005";
+const SCORING_URL = process.env.SCORING_URL ?? "http://localhost:3006";
+const DATABASE_URL = process.env.DATABASE_URL ?? "postgres://parikshahub:parikshahub@localhost:5432/parikshahub";
+const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
+
+function mulberry32(seed: number) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+async function reqJson<T = any>(url: string, init?: RequestInit): Promise<{ status: number; data: T; headers: Headers }> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "content-type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  let data: any = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { raw: text };
+  }
+  return { status: res.status, data, headers: res.headers };
+}
+
+async function checkHealth() {
+  const targets = [
+    ["payments", `${PAYMENTS_URL}/health`],
+    ["allocation", `${ALLOCATION_URL}/health`],
+    ["payment-gateway-sim", `${GATEWAY_SIM_URL}/health`],
+    ["scanning-hub-sim", `${SCAN_HUB_SIM_URL}/health`],
+    ["scan-ingest", `${SCAN_INGEST_URL}/health`],
+    ["scoring", `${SCORING_URL}/health`],
+  ] as const;
+
+  for (const [name, url] of targets) {
+    try {
+      const r = await reqJson(url);
+      if (r.status !== 200) throw new Error(`HTTP ${r.status}`);
+    } catch (err) {
+      throw new Error(`Service ${name} unreachable at ${url}. Start the stack first. (${String(err)})`);
+    }
+  }
+}
+
+async function waitUntil(fn: () => Promise<boolean>, timeoutMs = 15000, intervalMs = 150): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await fn()) return;
+    await new Promise(r => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+async function resetDb(pool: pg.Pool, redis: Redis) {
+  await pool.query(`
+    TRUNCATE TABLE
+      notifications,
+      marks,
+      answer_keys,
+      sheets,
+      ingest_chunks,
+      ingest_batches,
+      admit_card_jobs,
+      admit_cards,
+      allocations,
+      applicants,
+      centres,
+      outbox,
+      refunds,
+      payment_callbacks,
+      payments,
+      exam_settings
+    RESTART IDENTITY CASCADE
+  `);
+  await redis.flushdb();
+}
+
+async function runScenario1(pool: pg.Pool, seed: number) {
+  const rng = mulberry32(seed);
+  const tag = `S1-${seed}-${Math.floor(rng() * 10000)}`;
+  const app1 = `${tag}-APP1`;
+  const txn1 = `${tag}-TXN1`;
+  const app2 = `${tag}-APP2`;
+  const txn2 = `${tag}-TXN2`;
+  const traceId = `trace-s1-${seed}`;
+
+  // 1. Reset simulator switches
+  await reqJson(`${GATEWAY_SIM_URL}/control`, { method: "POST", body: JSON.stringify({ reset: true }) });
+
+  // 2. Start payment twice (retry start payment -> only 1 fee row)
+  const p1 = await reqJson(`${PAYMENTS_URL}/payments`, {
+    method: "POST",
+    headers: { "x-request-id": traceId },
+    body: JSON.stringify({ applicantId: app1, gatewayTxnId: txn1 }),
+  });
+  const p1Retry = await reqJson(`${PAYMENTS_URL}/payments`, {
+    method: "POST",
+    headers: { "x-request-id": traceId },
+    body: JSON.stringify({ applicantId: app1, gatewayTxnId: `${txn1}-OTHER` }),
+  });
+  assert.equal(p1.status, 200);
+  assert.equal(p1.headers.get("x-request-id"), traceId);
+  assert.equal(p1Retry.data.gatewayTxnId, txn1);
+
+  // 3. Configure gateway simulator: duplicate + late callback
+  await reqJson(`${GATEWAY_SIM_URL}/control`, {
+    method: "POST",
+    body: JSON.stringify({ duplicateCallback: true, lateCallback: true, lateDelayMs: 200 }),
+  });
+  const payRes = await reqJson(`${GATEWAY_SIM_URL}/gateway/pay`, {
+    method: "POST",
+    headers: { "x-request-id": traceId },
+    body: JSON.stringify({ gatewayTxnId: txn1, status: "SUCCESS" }),
+  });
+  assert.equal(payRes.status, 200);
+
+  // 4. Out-of-order callback test: FAILED first, then late SUCCESS must NOT override terminal FAILED
+  await reqJson(`${PAYMENTS_URL}/payments`, {
+    method: "POST",
+    body: JSON.stringify({ applicantId: app2, gatewayTxnId: txn2 }),
+  });
+  await reqJson(`${GATEWAY_SIM_URL}/control`, {
+    method: "POST",
+    body: JSON.stringify({ reset: true }),
+  });
+  await reqJson(`${GATEWAY_SIM_URL}/control`, {
+    method: "POST",
+    body: JSON.stringify({ outOfOrder: true }),
+  });
+  await reqJson(`${GATEWAY_SIM_URL}/gateway/pay`, {
+    method: "POST",
+    body: JSON.stringify({ gatewayTxnId: txn2 }),
+  });
+
+  // 5. Refund idempotency
+  const objId = `${tag}-OBJ1`;
+  const r1 = await reqJson(`${PAYMENTS_URL}/refunds`, {
+    method: "POST",
+    body: JSON.stringify({ objectionId: objId, applicantId: app1, amount: 500 }),
+  });
+  const r2 = await reqJson(`${PAYMENTS_URL}/refunds`, {
+    method: "POST",
+    body: JSON.stringify({ objectionId: objId, applicantId: app1, amount: 500 }),
+  });
+  assert.equal(r1.data.refunded, true);
+  assert.equal(r2.data.refunded, false);
+
+  // Wait for outbox relay
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM outbox WHERE published_at IS NULL`);
+    return Number(rows[0].c) === 0;
+  });
+
+  // Verify DB invariants
+  const dbApp1 = await pool.query(`SELECT * FROM payments WHERE applicant_id = $1`, [app1]);
+  assert.equal(dbApp1.rows.length, 1);
+  assert.equal(dbApp1.rows[0].status, "PAID");
+  assert.equal(dbApp1.rows[0].trace_id, traceId);
+
+  const dbApp2 = await pool.query(`SELECT * FROM payments WHERE applicant_id = $1`, [app2]);
+  assert.equal(dbApp2.rows.length, 1);
+  assert.equal(dbApp2.rows[0].status, "FAILED");
+
+  const dbRefunds = await pool.query(`SELECT * FROM refunds WHERE objection_id = $1`, [objId]);
+  assert.equal(dbRefunds.rows.length, 1);
+
+  const dbNotifs = await pool.query(
+    `SELECT * FROM notifications WHERE applicant_id = $1 AND channel = 'email'`,
+    [app1]
+  );
+  assert.equal(dbNotifs.rows.length, 1, "no duplicate notifications per channel");
+
+  console.log(`Scenario 1 PASSED (seed=${seed}): DB verified 1 payment/applicant, terminal state preserved, 1 refund/objection, 1 notification/channel.`);
+}
+
+async function runScenario2(pool: pg.Pool, seed: number) {
+  const rng = mulberry32(seed);
+  const districts = ["D1", "D2", "D3"];
+  const centres = [
+    { id: "C1", district: "D1", seats: 10, groundFloor: true },
+    { id: "C2", district: "D1", seats: 12, groundFloor: false },
+    { id: "C3", district: "D2", seats: 15, groundFloor: true },
+    { id: "C4", district: "D3", seats: 8, groundFloor: false },
+  ];
+  const applicants = Array.from({ length: 60 }, (_, i) => {
+    const d1 = districts[Math.floor(rng() * districts.length)];
+    const d2 = districts[Math.floor(rng() * districts.length)];
+    return {
+      id: `A-${String(i + 1).padStart(3, "0")}`,
+      applicationTime: 1000 + Math.floor(rng() * 5000),
+      districtPrefs: [d1, d2],
+      needsGroundFloor: rng() < 0.25,
+    };
+  });
+
+  const run1 = await reqJson(`${ALLOCATION_URL}/allocations/run`, {
+    method: "POST",
+    body: JSON.stringify({ centres, applicants }),
+  });
+  assert.equal(run1.status, 200);
+
+  // Shuffled run must yield identical output (determinism)
+  const shuffledApplicants = [...applicants].sort(() => rng() - 0.5);
+  const shuffledCentres = [...centres].reverse();
+  const run2 = await reqJson(`${ALLOCATION_URL}/allocations/run`, {
+    method: "POST",
+    body: JSON.stringify({ centres: shuffledCentres, applicants: shuffledApplicants }),
+  });
+  assert.equal(run2.status, 200);
+  assert.deepEqual(run1.data.allocations, run2.data.allocations, "allocation must be deterministic");
+
+  // Cross-candidate isolation check
+  const forbidden = await reqJson(`${ALLOCATION_URL}/allocations/A-001`, {
+    headers: { "x-applicant-id": "A-002" },
+  });
+  assert.equal(forbidden.status, 403);
+
+  // DB invariants
+  const overfilled = await pool.query(`
+    SELECT c.id, c.seats, COUNT(al.applicant_id) AS assigned
+    FROM centres c
+    LEFT JOIN allocations al ON al.centre_id = c.id
+    GROUP BY c.id, c.seats
+    HAVING COUNT(al.applicant_id) > c.seats
+  `);
+  assert.equal(overfilled.rows.length, 0, "no centre overfilled");
+
+  const groundFloorViolations = await pool.query(`
+    SELECT ap.id
+    FROM applicants ap
+    JOIN allocations al ON al.applicant_id = ap.id
+    JOIN centres c ON c.id = al.centre_id
+    WHERE ap.needs_ground_floor = true AND c.ground_floor = false
+  `);
+  assert.equal(groundFloorViolations.rows.length, 0, "ground floor requirement honored");
+
+  console.log(`Scenario 2 PASSED (seed=${seed}): 60 applicants allocated deterministically, 0 overfills, 0 ground-floor violations, cross-candidate access blocked.`);
+}
+
+async function runScenario4(pool: pg.Pool, seed: number) {
+  const centres = [{ id: "C1", district: "D1", seats: 50, groundFloor: true }];
+  const applicants = Array.from({ length: 20 }, (_, i) => ({
+    id: `AC-${String(i + 1).padStart(3, "0")}`,
+    applicationTime: i + 1,
+    districtPrefs: ["D1"],
+    needsGroundFloor: false,
+  }));
+
+  await reqJson(`${ALLOCATION_URL}/allocations/run`, {
+    method: "POST",
+    body: JSON.stringify({ centres, applicants }),
+  });
+
+  // Trigger bulk generation with simulated worker crash at index 7
+  const gen = await reqJson(`${ALLOCATION_URL}/admit-cards/generate`, {
+    method: "POST",
+    body: JSON.stringify({ crashAfter: 7 }),
+  });
+  assert.equal(gen.status, 202);
+  assert.equal(gen.data.enqueued, 20);
+
+  // Wait for admit-card worker(s) to retry the crashed job and finish all 20
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM admit_cards`);
+    return Number(rows[0].c) === 20;
+  }, 20000);
+
+  // Re-trigger bulk generation: existing cards should be skipped idempotently (version remains 1)
+  await reqJson(`${ALLOCATION_URL}/admit-cards/generate`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM admit_card_jobs WHERE status = 'PENDING'`);
+    return Number(rows[0].c) === 0;
+  }, 15000);
+
+  const versions = await pool.query(`SELECT COUNT(*) AS c FROM admit_cards WHERE card_version = 1`);
+  assert.equal(Number(versions.rows[0].c), 20, "idempotent resume must not bump card_version");
+
+  // Verify QR endpoint works
+  const cardRes = await reqJson(`${ALLOCATION_URL}/admit-cards/AC-001`);
+  assert.equal(cardRes.status, 200);
+  const qrRes = await reqJson(`${ALLOCATION_URL}/admit-cards/verify-qr?token=${cardRes.data.card.qrToken}`);
+  assert.equal(qrRes.status, 200);
+  assert.equal(qrRes.data.valid, true);
+  assert.equal(qrRes.data.applicantId, "AC-001");
+
+  console.log(`Scenario 4 PASSED (seed=${seed}): 20 admit cards generated across simulated crash+retry, idempotent re-run preserved v1, QR verified.`);
+}
+
+async function runScenario5(pool: pg.Pool, seed: number) {
+  const centres = [{ id: "C1", district: "D1", seats: 40, groundFloor: true }];
+  const applicants = Array.from({ length: 15 }, (_, i) => ({
+    id: `P5-${String(i + 1).padStart(3, "0")}`,
+    applicationTime: i + 1,
+    districtPrefs: ["D1"],
+    needsGroundFloor: false,
+  }));
+
+  await reqJson(`${ALLOCATION_URL}/allocations/run`, {
+    method: "POST",
+    body: JSON.stringify({ centres, applicants }),
+  });
+  await reqJson(`${ALLOCATION_URL}/admit-cards/generate`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM admit_cards`);
+    return Number(rows[0].c) === 15;
+  });
+
+  // Reissue a single card via priority stream
+  const reissue = await reqJson(`${ALLOCATION_URL}/admit-cards/P5-003/reissue`, { method: "POST" });
+  assert.equal(reissue.status, 202);
+
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT card_version FROM admit_cards WHERE applicant_id = 'P5-003'`);
+    return Number(rows[0]?.card_version) === 2;
+  });
+
+  const others = await pool.query(`SELECT COUNT(*) AS c FROM admit_cards WHERE applicant_id != 'P5-003' AND card_version = 1`);
+  assert.equal(Number(others.rows[0].c), 14, "only reissued card bumped to version 2");
+
+  console.log(`Scenario 5 PASSED (seed=${seed}): Priority reissue bumped P5-003 to v2 while 14 other cards stayed v1.`);
+}
+
+async function runScenario7(pool: pg.Pool, seed: number) {
+  const sheets = [
+    { sheetId: `SH-${seed}-1`, applicantId: `AP-${seed}-1`, answers: { Q1: "A", Q2: "B", Q3: "C" } },
+    { sheetId: `SH-${seed}-2`, applicantId: `AP-${seed}-2`, answers: { Q1: "A", Q2: "D", Q3: "C" } },
+    { sheetId: `SH-${seed}-3`, applicantId: `AP-${seed}-3`, answers: { Q1: "B", Q2: "B", Q3: "" } },
+  ];
+
+  // Configure answer key v1 first so scoring worker can score ingested sheets
+  await reqJson(`${SCORING_URL}/answer-keys`, {
+    method: "POST",
+    body: JSON.stringify({ keyVersion: 1, keyData: { Q1: ["A"], Q2: ["B"], Q3: ["C"] } }),
+  });
+
+  const uploadId = `HUB-${seed}-1`;
+
+  // 1. Break upload halfway
+  await reqJson(`${SCAN_HUB_SIM_URL}/control`, {
+    method: "POST",
+    body: JSON.stringify({ breakHalfway: true, uploadTwice: false }),
+  });
+  const interrupted = await reqJson(`${SCAN_HUB_SIM_URL}/hub/upload`, {
+    method: "POST",
+    body: JSON.stringify({ uploadId, sheets, chunkSize: 64 }),
+  });
+  assert.equal(interrupted.status, 206);
+  assert.equal(interrupted.data.status, "INTERRUPTED");
+
+  // 2. Resume upload
+  const resumed = await reqJson(`${SCAN_HUB_SIM_URL}/hub/resume`, {
+    method: "POST",
+    body: JSON.stringify({ uploadId }),
+  });
+  assert.equal(resumed.status, 200);
+  assert.equal(resumed.data.finaliseRes.status, "ACCEPTED");
+
+  // 3. Upload exact same batch from another hub -> must be DUPLICATE
+  await reqJson(`${SCAN_HUB_SIM_URL}/control`, {
+    method: "POST",
+    body: JSON.stringify({ reset: true }),
+  });
+  await reqJson(`${SCAN_HUB_SIM_URL}/control`, {
+    method: "POST",
+    body: JSON.stringify({ uploadTwice: true }),
+  });
+  const dupRun = await reqJson(`${SCAN_HUB_SIM_URL}/hub/upload`, {
+    method: "POST",
+    body: JSON.stringify({ uploadId: `HUB-${seed}-2`, sheets, chunkSize: 64 }),
+  });
+  assert.equal(dupRun.data.firstFinalise.status, "DUPLICATE");
+  assert.equal(dupRun.data.duplicateFinalise.status, "DUPLICATE");
+
+  // Wait for scoring worker to score the 3 ingested sheets
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM marks`);
+    return Number(rows[0].c) === 3;
+  });
+
+  const sheetCount = await pool.query(`SELECT COUNT(*) AS c FROM sheets`);
+  assert.equal(Number(sheetCount.rows[0].c), 3, "duplicate batch did not create duplicate sheets");
+
+  console.log(`Scenario 7 PASSED (seed=${seed}): interrupted upload resumed & accepted once, duplicate batch rejected, 3 sheets scored.`);
+}
+
+async function runScenario10(pool: pg.Pool, seed: number) {
+  // Seed answer key v1 + ingest 3 sheets
+  await reqJson(`${SCORING_URL}/answer-keys`, {
+    method: "POST",
+    body: JSON.stringify({ keyVersion: 1, keyData: { Q1: ["A"], Q2: ["B"], Q3: ["C"] } }),
+  });
+  const sheets = [
+    { sheetId: `R10-${seed}-1`, applicantId: `CAND-${seed}-1`, answers: { Q1: "A", Q2: "B", Q3: "C" } }, // v1=3, v2=1.75
+    { sheetId: `R10-${seed}-2`, applicantId: `CAND-${seed}-2`, answers: { Q1: "A", Q2: "D", Q3: "C" } }, // v1=1.75, v2=3
+    { sheetId: `R10-${seed}-3`, applicantId: `CAND-${seed}-3`, answers: { Q1: "A", Q2: "X", Q3: "" } },  // v1=0.75, v2=1.75
+  ];
+
+  await reqJson(`${SCAN_HUB_SIM_URL}/control`, { method: "POST", body: JSON.stringify({ reset: true }) });
+  const up = await reqJson(`${SCAN_HUB_SIM_URL}/hub/upload`, {
+    method: "POST",
+    body: JSON.stringify({ uploadId: `U10-${seed}`, sheets, chunkSize: 128 }),
+  });
+  assert.equal(up.data.firstFinalise.status, "ACCEPTED");
+
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM marks WHERE revision = 1`);
+    return Number(rows[0].c) === 3;
+  });
+
+  // Invariant: No result shown before publish time
+  const future = new Date(Date.now() + 60_000).toISOString();
+  await reqJson(`${SCORING_URL}/exam/publish`, { method: "POST", body: JSON.stringify({ publishAt: future }) });
+  const earlyRes = await reqJson(`${SCORING_URL}/results/CAND-${seed}-1`);
+  assert.equal(earlyRes.status, 403, "must block result lookup before publish time");
+
+  // Revise key (Q2 -> D, Q3 dropped -> +1 to all)
+  const rescore = await reqJson(`${SCORING_URL}/scoring/rescore`, {
+    method: "POST",
+    body: JSON.stringify({ keyVersion: 2, keyData: { Q1: ["A"], Q2: ["D"], Q3: [] } }),
+  });
+  assert.equal(rescore.status, 202);
+
+  await waitUntil(async () => {
+    const { rows } = await pool.query(`SELECT COUNT(*) AS c FROM marks WHERE revision = 2`);
+    return Number(rows[0].c) === 3;
+  });
+
+  // Publish now
+  await reqJson(`${SCORING_URL}/exam/publish`, {
+    method: "POST",
+    body: JSON.stringify({ publishAt: new Date(Date.now() - 1000).toISOString() }),
+  });
+
+  // Cross-candidate access blocked
+  const cross = await reqJson(`${SCORING_URL}/results/CAND-${seed}-1`, {
+    headers: { "x-applicant-id": `CAND-${seed}-2` },
+  });
+  assert.equal(cross.status, 403);
+
+  // Result traces to sheet, keyVersion=2, normalisationVersion=2, revision=2
+  const finalRes = await reqJson(`${SCORING_URL}/results/CAND-${seed}-1`);
+  assert.equal(finalRes.status, 200);
+  assert.equal(finalRes.data.revision, 2);
+  assert.equal(finalRes.data.keyVersion, 2);
+  assert.equal(finalRes.data.normalisationVersion, 2);
+  assert.equal(finalRes.data.sheetId, `R10-${seed}-1`);
+
+  // Verify old revision 1 rows were NOT overwritten
+  const rev1 = await pool.query(`SELECT COUNT(*) AS c FROM marks WHERE revision = 1`);
+  assert.equal(Number(rev1.rows[0].c), 3, "revision 1 marks preserved");
+
+  console.log(`Scenario 10 PASSED (seed=${seed}): pre-publish blocked (403), revised key created revision 2 preserving rev 1, provenance verified.`);
+}
+
+async function main() {
+  const arg = process.argv[2] ?? "all";
+  const seedArg = Number(process.argv[3] ?? "42");
+  const seed = Number.isFinite(seedArg) ? seedArg : 42;
+
+  await checkHealth();
+
+  const pool = new pg.Pool({ connectionString: DATABASE_URL });
+  const redis = new Redis(REDIS_URL);
+
+  try {
+    const scenarios = arg === "all" ? [1, 2, 4, 5, 7, 10] : [Number(arg)];
+    for (const s of scenarios) {
+      await resetDb(pool, redis);
+      if (s === 1) await runScenario1(pool, seed);
+      else if (s === 2) await runScenario2(pool, seed);
+      else if (s === 4) await runScenario4(pool, seed);
+      else if (s === 5) await runScenario5(pool, seed);
+      else if (s === 7) await runScenario7(pool, seed);
+      else if (s === 10) await runScenario10(pool, seed);
+      else throw new Error(`Scenario ${s} is not implemented yet. Implemented: 1, 2, 4, 5, 7, 10`);
+    }
+  } finally {
+    await pool.end();
+    await redis.quit();
+  }
+}
+
+main().catch(err => {
+  console.error("SCENARIO FAILED:", err);
+  process.exit(1);
+});
