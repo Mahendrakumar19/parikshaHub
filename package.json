@@ -1,0 +1,27 @@
+{
+  "name": "parikshahub",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/shared",
+    "services/payments",
+    "services/allocation",
+    "workers/admit-card",
+    "workers/scan-ingest",
+    "workers/scoring",
+    "simulators/payment-gateway",
+    "simulators/scanning-hub"
+  ],
+  "scripts": {
+    "migrate": "npm --workspace=@parikshahub/shared run migrate",
+    "test": "npm --workspace=@parikshahub/shared test && npm --workspace=payments test && npm --workspace=allocation test && npm --workspace=admit-card test && npm --workspace=scan-ingest test && npm --workspace=scoring test && tsx --test tests/*.test.ts",
+    "loadtest": "tsx tests/load-results.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "fast-check": "^3.22.0",
+    "tsx": "^4.7.0",
+    "typescript": "^5.4.0"
+  }
+}

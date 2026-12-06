@@ -1,9 +1,15 @@
 {
   "name": "admit-card",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "scripts": { "test": "tsx --test src/*.test.ts" },
+  "scripts": {
+    "start": "tsx src/process.ts",
+    "test": "tsx --test src/*.test.ts"
+  },
+  "dependencies": {
+    "@parikshahub/shared": "*"
+  },
   "devDependencies": {
     "@types/node": "^20.11.0",
     "tsx": "^4.7.0",
