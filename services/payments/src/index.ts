@@ -1,30 +1,103 @@
 import express from "express";
-import { PaymentStore } from "./store.js";
-import { startPayment, handleGatewayCallback } from "./payments.js";
+import {
+  createRedisClient,
+  log,
+  runMigrations,
+  startOutboxRelay,
+  traceMiddleware,
+} from "@parikshahub/shared";
+import { PgPaymentStore } from "./pgStore.js";
 
-export function buildApp(store = new PaymentStore()) {
+export function buildApp(store = new PgPaymentStore()) {
   const app = express();
   app.use(express.json());
+  app.use(traceMiddleware("payments"));
 
-  app.post("/payments", (req, res) => {
-    const { applicantId, gatewayTxnId } = req.body;
-    if (!applicantId || !gatewayTxnId) return res.status(400).json({ error: "missing fields" });
-    res.json(startPayment(store, applicantId, gatewayTxnId));
+  app.get("/health", (_req, res) => {
+    res.json({ ok: true, service: "payments" });
   });
 
-  app.post("/callbacks/gateway", (req, res) => {
-    res.json(handleGatewayCallback(store, req.body));
+  app.post("/payments", async (req, res, next) => {
+    try {
+      const { applicantId, gatewayTxnId, amount } = req.body ?? {};
+      if (!applicantId || !gatewayTxnId) {
+        return res.status(400).json({ error: "missing applicantId or gatewayTxnId" });
+      }
+      const p = await store.createPending(
+        String(applicantId),
+        Number(amount ?? 500),
+        String(gatewayTxnId),
+        req.traceId
+      );
+      res.json(p);
+    } catch (err) {
+      next(err);
+    }
   });
 
-  app.get("/payments/:applicantId", (req, res) => {
-    const p = store.get(req.params.applicantId);
-    if (!p) return res.status(404).json({ error: "not found" });
-    res.json(p);
+  app.post("/callbacks/gateway", async (req, res, next) => {
+    try {
+      const { callbackId, gatewayTxnId, status } = req.body ?? {};
+      if (!callbackId || !gatewayTxnId || (status !== "SUCCESS" && status !== "FAILED")) {
+        return res.status(400).json({ error: "invalid callback payload" });
+      }
+      const result = await store.applyCallback(
+        String(callbackId),
+        String(gatewayTxnId),
+        status === "SUCCESS",
+        req.traceId
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get("/payments/:applicantId", async (req, res, next) => {
+    try {
+      const p = await store.get(req.params.applicantId);
+      if (!p) return res.status(404).json({ error: "not found" });
+      res.json(p);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post("/refunds", async (req, res, next) => {
+    try {
+      const { objectionId, applicantId, amount } = req.body ?? {};
+      if (!objectionId) return res.status(400).json({ error: "missing objectionId" });
+      const result = await store.refundOnce(
+        String(objectionId),
+        String(applicantId ?? "UNKNOWN"),
+        Number(amount ?? 500),
+        req.traceId
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const message = err instanceof Error ? err.message : String(err);
+    log("payments", "error", { traceId: req.traceId, message });
+    res.status(500).json({ error: "internal error", traceId: req.traceId });
   });
 
   return app;
 }
 
 if (process.env.NODE_ENV !== "test") {
-  buildApp().listen(3001, () => console.log("payments on :3001"));
+  const port = Number(process.env.PAYMENTS_PORT ?? 3001);
+  runMigrations()
+    .then(() => {
+      const redis = createRedisClient();
+      startOutboxRelay(redis, 150);
+      buildApp().listen(port, () => log("payments", "listening", { port }));
+    })
+    .catch(err => {
+      console.error("Failed to start payments service:", err);
+      process.exit(1);
+    });
 }

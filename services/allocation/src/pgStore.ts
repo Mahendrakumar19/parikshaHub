@@ -1,0 +1,324 @@
+import { randomUUID } from "node:crypto";
+import type pg from "pg";
+import { enqueueOutbox, getPool, STREAMS, withTransaction } from "@parikshahub/shared";
+import { allocate, type Allocation, type Applicant, type Centre } from "./allocate.js";
+
+export class PgAllocationStore {
+  constructor(private pool: pg.Pool = getPool()) {}
+
+  async upsertCentres(centres: Centre[]): Promise<void> {
+    await withTransaction(async client => {
+      for (const c of centres) {
+        await client.query(
+          `INSERT INTO centres (id, district, seats, ground_floor)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (id) DO UPDATE SET
+             district = EXCLUDED.district,
+             seats = EXCLUDED.seats,
+             ground_floor = EXCLUDED.ground_floor`,
+          [c.id, c.district, c.seats, c.groundFloor]
+        );
+      }
+    });
+  }
+
+  async upsertApplicants(applicants: Applicant[]): Promise<void> {
+    await withTransaction(async client => {
+      for (const a of applicants) {
+        await client.query(
+          `INSERT INTO applicants (id, application_time, district_prefs, needs_ground_floor)
+           VALUES ($1, $2, $3::jsonb, $4)
+           ON CONFLICT (id) DO UPDATE SET
+             application_time = EXCLUDED.application_time,
+             district_prefs = EXCLUDED.district_prefs,
+             needs_ground_floor = EXCLUDED.needs_ground_floor`,
+          [a.id, a.applicationTime, JSON.stringify(a.districtPrefs), a.needsGroundFloor]
+        );
+      }
+    });
+  }
+
+  async runAllocation(opts: {
+    centres?: Centre[];
+    applicants?: Applicant[];
+    enqueueAdmitCards?: boolean;
+    traceId?: string;
+  }): Promise<{ runId: string; count: number; allocations: Allocation[] }> {
+    const runId = randomUUID();
+    return withTransaction(async client => {
+      if (opts.centres) {
+        for (const c of opts.centres) {
+          await client.query(
+            `INSERT INTO centres (id, district, seats, ground_floor)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (id) DO UPDATE SET
+               district = EXCLUDED.district,
+               seats = EXCLUDED.seats,
+               ground_floor = EXCLUDED.ground_floor`,
+            [c.id, c.district, c.seats, c.groundFloor]
+          );
+        }
+      }
+
+      if (opts.applicants) {
+        for (const a of opts.applicants) {
+          await client.query(
+            `INSERT INTO applicants (id, application_time, district_prefs, needs_ground_floor)
+             VALUES ($1, $2, $3::jsonb, $4)
+             ON CONFLICT (id) DO UPDATE SET
+               application_time = EXCLUDED.application_time,
+               district_prefs = EXCLUDED.district_prefs,
+               needs_ground_floor = EXCLUDED.needs_ground_floor`,
+            [a.id, a.applicationTime, JSON.stringify(a.districtPrefs), a.needsGroundFloor]
+          );
+        }
+      }
+
+      const cRows = await client.query<{
+        id: string;
+        district: string;
+        seats: number;
+        ground_floor: boolean;
+      }>(`SELECT id, district, seats, ground_floor FROM centres ORDER BY id`);
+
+      const aRows = await client.query<{
+        id: string;
+        application_time: string;
+        district_prefs: string[];
+        needs_ground_floor: boolean;
+      }>(`SELECT id, application_time, district_prefs, needs_ground_floor FROM applicants`);
+
+      const centres: Centre[] = cRows.rows.map(r => ({
+        id: r.id,
+        district: r.district,
+        seats: r.seats,
+        groundFloor: r.ground_floor,
+      }));
+      const applicants: Applicant[] = aRows.rows.map(r => ({
+        id: r.id,
+        applicationTime: Number(r.application_time),
+        districtPrefs: r.district_prefs,
+        needsGroundFloor: r.needs_ground_floor,
+      }));
+
+      const result = allocate(centres, applicants);
+
+      await client.query(`DELETE FROM allocations`);
+      for (const item of result) {
+        await client.query(
+          `INSERT INTO allocations (applicant_id, centre_id, run_id)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (applicant_id) DO UPDATE SET
+             centre_id = EXCLUDED.centre_id,
+             run_id = EXCLUDED.run_id,
+             allocated_at = now()`,
+          [item.applicantId, item.centreId, runId]
+        );
+      }
+
+      // DB-level verification: no centre overfilled
+      const overfillCheck = await client.query<{ id: string; seats: number; assigned: string }>(
+        `SELECT c.id, c.seats, COUNT(al.applicant_id) AS assigned
+         FROM centres c
+         LEFT JOIN allocations al ON al.centre_id = c.id
+         GROUP BY c.id, c.seats
+         HAVING COUNT(al.applicant_id) > c.seats`
+      );
+      if (overfillCheck.rows.length > 0) {
+        throw new Error(`Centre overfilled: ${overfillCheck.rows[0].id}`);
+      }
+
+      await enqueueOutbox(
+        client,
+        STREAMS.ALLOCATION_EVENTS,
+        "AllocationCompleted",
+        { runId, count: result.length },
+        opts.traceId
+      );
+
+      if (opts.enqueueAdmitCards) {
+        for (const item of result) {
+          if (!item.centreId) continue;
+          const jobId = `bulk-${runId}-${item.applicantId}`;
+          await client.query(
+            `INSERT INTO admit_card_jobs (job_id, applicant_id, priority, status, trace_id)
+             VALUES ($1, $2, false, 'PENDING', $3)
+             ON CONFLICT (job_id) DO NOTHING`,
+            [jobId, item.applicantId, opts.traceId ?? null]
+          );
+          await enqueueOutbox(
+            client,
+            STREAMS.ADMIT_CARD_BULK,
+            "AdmitCardGenerate",
+            { jobId, applicantId: item.applicantId, centreId: item.centreId, priority: false },
+            opts.traceId
+          );
+        }
+      }
+
+      return { runId, count: result.length, allocations: result };
+    });
+  }
+
+  async getAllocation(applicantId: string) {
+    const { rows } = await this.pool.query<{
+      applicant_id: string;
+      centre_id: string | null;
+      run_id: string;
+      allocated_at: string;
+    }>(
+      `SELECT applicant_id, centre_id, run_id, allocated_at
+       FROM allocations WHERE applicant_id = $1`,
+      [applicantId]
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      applicantId: r.applicant_id,
+      centreId: r.centre_id,
+      runId: r.run_id,
+      allocatedAt: r.allocated_at,
+    };
+  }
+
+  async enqueueBulkAdmitCards(opts: {
+    applicantIds?: string[];
+    crashAfter?: number;
+    traceId?: string;
+  }): Promise<{ enqueued: number; jobIds: string[] }> {
+    return withTransaction(async client => {
+      const { rows } = opts.applicantIds?.length
+        ? await client.query<{ applicant_id: string; centre_id: string | null }>(
+            `SELECT applicant_id, centre_id FROM allocations WHERE applicant_id = ANY($1::text[]) AND centre_id IS NOT NULL ORDER BY applicant_id`,
+            [opts.applicantIds]
+          )
+        : await client.query<{ applicant_id: string; centre_id: string | null }>(
+            `SELECT applicant_id, centre_id FROM allocations WHERE centre_id IS NOT NULL ORDER BY applicant_id`
+          );
+
+      const batchId = randomUUID().slice(0, 8);
+      const jobIds: string[] = [];
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const jobId = `bulk-${batchId}-${row.applicant_id}`;
+        jobIds.push(jobId);
+        await client.query(
+          `INSERT INTO admit_card_jobs (job_id, applicant_id, priority, status, trace_id)
+           VALUES ($1, $2, false, 'PENDING', $3)`,
+          [jobId, row.applicant_id, opts.traceId ?? null]
+        );
+        await enqueueOutbox(
+          client,
+          STREAMS.ADMIT_CARD_BULK,
+          "AdmitCardGenerate",
+          {
+            jobId,
+            applicantId: row.applicant_id,
+            centreId: row.centre_id,
+            priority: false,
+            ...(opts.crashAfter !== undefined && i === opts.crashAfter ? { simulateCrash: true } : {}),
+          },
+          opts.traceId
+        );
+      }
+      return { enqueued: jobIds.length, jobIds };
+    });
+  }
+
+  async enqueueReissueAdmitCard(applicantId: string, traceId?: string): Promise<{ jobId: string }> {
+    return withTransaction(async client => {
+      const alloc = await client.query<{ centre_id: string | null }>(
+        `SELECT centre_id FROM allocations WHERE applicant_id = $1`,
+        [applicantId]
+      );
+      const centreId = alloc.rows[0]?.centre_id ?? null;
+      const jobId = `reissue-${randomUUID().slice(0, 8)}-${applicantId}`;
+      await client.query(
+        `INSERT INTO admit_card_jobs (job_id, applicant_id, priority, status, trace_id)
+         VALUES ($1, $2, true, 'PENDING', $3)`,
+        [jobId, applicantId, traceId ?? null]
+      );
+      await enqueueOutbox(
+        client,
+        STREAMS.ADMIT_CARD_PRIORITY,
+        "AdmitCardReissue",
+        { jobId, applicantId, centreId, priority: true },
+        traceId
+      );
+      return { jobId };
+    });
+  }
+
+  async getAdmitCardStatus(applicantId: string) {
+    const cardRes = await this.pool.query<{
+      applicant_id: string;
+      centre_id: string | null;
+      card_version: number;
+      qr_token: string;
+      payload: string;
+      updated_at: string;
+    }>(
+      `SELECT applicant_id, centre_id, card_version, qr_token, payload, updated_at
+       FROM admit_cards WHERE applicant_id = $1`,
+      [applicantId]
+    );
+    const jobRes = await this.pool.query<{
+      job_id: string;
+      status: string;
+      priority: boolean;
+      updated_at: string;
+    }>(
+      `SELECT job_id, status, priority, updated_at
+       FROM admit_card_jobs WHERE applicant_id = $1
+       ORDER BY updated_at DESC LIMIT 1`,
+      [applicantId]
+    );
+
+    if (cardRes.rows.length === 0 && jobRes.rows.length === 0) return null;
+    const card = cardRes.rows[0];
+    const job = jobRes.rows[0];
+    return {
+      applicantId,
+      status: card ? "READY" : job?.status ?? "PENDING",
+      card: card
+        ? {
+            centreId: card.centre_id,
+            cardVersion: card.card_version,
+            qrToken: card.qr_token,
+            payload: card.payload,
+            updatedAt: card.updated_at,
+          }
+        : null,
+      latestJob: job
+        ? {
+            jobId: job.job_id,
+            status: job.status,
+            priority: job.priority,
+            updatedAt: job.updated_at,
+          }
+        : null,
+    };
+  }
+
+  async verifyQr(token: string) {
+    const { rows } = await this.pool.query<{
+      applicant_id: string;
+      centre_id: string | null;
+      card_version: number;
+      qr_token: string;
+    }>(
+      `SELECT applicant_id, centre_id, card_version, qr_token
+       FROM admit_cards WHERE qr_token = $1`,
+      [token]
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      valid: true,
+      applicantId: r.applicant_id,
+      centreId: r.centre_id,
+      cardVersion: r.card_version,
+      qrToken: r.qr_token,
+    };
+  }
+}
