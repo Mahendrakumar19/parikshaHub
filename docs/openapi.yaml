@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: ParikshaHub API
-  version: 0.3.0
+  version: 0.4.0
   description: >
     HTTP APIs for ParikshaHub services, workers, read model, and fault-injection simulators.
     All endpoints accept and propagate `x-request-id`.
@@ -24,6 +24,8 @@ servers:
     description: SMS & WhatsApp Vendor simulator
   - url: http://localhost:3009
     description: Notifications dispatcher & reconciler
+  - url: http://localhost:3010
+    description: Recruiting Department Webhook simulator
 
 paths:
   /health:
@@ -130,6 +132,12 @@ paths:
       responses:
         "202": { description: Jobs enqueued }
 
+  /admit-cards/progress:
+    get:
+      summary: Get bulk admit card batch progress counts (port 3002)
+      responses:
+        "200": { description: totalJobs, doneJobs, pendingJobs }
+
   /admit-cards/{applicantId}/reissue:
     post:
       summary: Enqueue priority admit card reissue onto stream:admit-card:priority (port 3002)
@@ -143,7 +151,7 @@ paths:
 
   /admit-cards/{applicantId}:
     get:
-      summary: Get admit card status and QR token (port 3002)
+      summary: Get admit card status, batch progress, and QR token (port 3002)
       parameters:
         - in: path
           name: applicantId
@@ -209,11 +217,81 @@ paths:
       responses:
         "202": { description: KeyRevised event enqueued }
 
+  /scoring/emit-event:
+    post:
+      summary: Emit v1 or v2 SheetScoreRequested event onto stream:scoring (port 3006)
+      responses:
+        "202": { description: Event published }
+
+  /scoring/fix-normalisation:
+    post:
+      summary: Apply a corrected shift normalisation revision, rebuild merit, and queue signed department webhooks (port 3006)
+      responses:
+        "200": { description: Correction revision published and webhooks queued }
+
+  /scoring/readiness:
+    get:
+      summary: Check pending manual review sheets and unscored sheet counts (port 3006)
+      responses:
+        "200": { description: Readiness report }
+
+  /review-queue:
+    get:
+      summary: List machine-unreadable OMR sheets awaiting manual review (port 3006)
+      responses:
+        "200": { description: Pending/resolved review sheets }
+
+  /review-queue/{sheetId}/resolve:
+    post:
+      summary: Submit manually verified answers for an unreadable sheet and enqueue scoring (port 3006)
+      parameters:
+        - in: path
+          name: sheetId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Resolved and enqueued }
+
+  /attendance:
+    post:
+      summary: Ingest centre attendance records (late ABSENT flags conflicting sheets and removes published results) (port 3006)
+      responses:
+        "200": { description: Recorded count and flagged sheet count }
+
+  /departments:
+    post:
+      summary: Register a recruiting department webhook URL and HMAC secret (port 3006)
+      responses:
+        "200": { description: Registered }
+
+  /departments/deliver-pending:
+    post:
+      summary: Retry all pending/failed signed department webhook deliveries (port 3006)
+      responses:
+        "200": { description: Delivered and failed counts }
+
+  /merit:
+    get:
+      summary: Fetch current merit list ordered by normalised DESC, wrongCount ASC, dob ASC (port 3006)
+      responses:
+        "200": { description: Merit list }
+    delete:
+      summary: Delete merit list (for Scenario 18 rebuild test) (port 3006)
+      responses:
+        "200": { description: Deleted }
+
+  /merit/rebuild:
+    post:
+      summary: Rebuild merit list deterministically from sheet, mark, and applicant history (port 3006)
+      responses:
+        "200": { description: Rebuilt merit list }
+
   /exam/publish:
     post:
-      summary: Set result publish timestamp gate (port 3006)
+      summary: Set result publish timestamp gate (returns 409 if manual review items remain pending) (port 3006)
       responses:
         "200": { description: Publish time updated }
+        "409": { description: Pending manual review sheets block publication }
 
   /admin/clock:
     post:
@@ -257,11 +335,11 @@ paths:
 
   /control:
     get:
-      summary: Read fault-injection switches (ports 3003, 3004, 3008)
+      summary: Read fault-injection switches (ports 3003, 3004, 3008, 3010)
       responses:
         "200": { description: Switch state }
     post:
-      summary: Update fault-injection switches (ports 3003, 3004, 3008)
+      summary: Update fault-injection switches (ports 3003, 3004, 3008, 3010)
       responses:
         "200": { description: Updated switch state }
 
@@ -308,3 +386,16 @@ paths:
       summary: Simulated WhatsApp fallback send endpoint (port 3008)
       responses:
         "202": { description: Accepted }
+
+  /webhook/{deptId}:
+    post:
+      summary: Department webhook receiver verifying x-parikshahub-signature HMAC-SHA256 header (port 3010)
+      parameters:
+        - in: path
+          name: deptId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Signature verified and recorded }
+        "401": { description: Invalid signature }
+        "503": { description: Simulated department downtime }
