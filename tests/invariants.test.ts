@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fc from "fast-check";
 import { PaymentStore } from "../services/payments/src/store.js";
 import { allocate, type Applicant, type Centre } from "../services/allocation/src/allocate.js";
+import { IngestStore } from "../workers/scan-ingest/src/ingest.js";
+import { score } from "../workers/scoring/src/rescore.js";
 
 type PayOp =
   | { type: "start"; applicantId: string; txnId: string }
@@ -120,5 +122,55 @@ test("property: random allocation inputs never overfill centres and remain deter
       }
     ),
     { numRuns: 200 }
+  );
+});
+
+test("property: Invariant 4 — random chunked upload/retry/duplicate sequences lose no sheet and score each once per revision", () => {
+  const key = { Q1: ["A"], Q2: ["B"], Q3: ["C"] };
+  const sheetArb = fc.record({
+    sheetId: fc.stringMatching(/^S[0-9]{1,3}$/),
+    answers: fc.record({
+      Q1: fc.constantFrom("A", "B", ""),
+      Q2: fc.constantFrom("B", "C", ""),
+      Q3: fc.constantFrom("C", "D", ""),
+    }),
+  });
+
+  fc.assert(
+    fc.property(
+      fc.uniqueArray(sheetArb, { selector: s => s.sheetId, minLength: 1, maxLength: 10 }),
+      fc.array(fc.integer({ min: 0, max: 5 }), { minLength: 3, maxLength: 15 }),
+      (sheets, extraChunkRetries) => {
+        const store = new IngestStore();
+        const raw = Buffer.from(JSON.stringify(sheets), "utf8");
+        const mid = Math.max(1, Math.floor(raw.length / 2));
+        const chunks = [raw.subarray(0, mid), raw.subarray(mid)];
+
+        // Upload 1: partial, then retried chunks in arbitrary order, then complete
+        store.receiveChunk("U1", 0, chunks[0]);
+        assert.equal(store.finalise("U1", 2), "INCOMPLETE");
+        for (const r of extraChunkRetries) {
+          const idx = r % 2;
+          store.receiveChunk("U1", idx, chunks[idx]);
+        }
+        store.receiveChunk("U1", 1, chunks[1]);
+        assert.equal(store.finalise("U1", 2), "ACCEPTED");
+
+        // Upload 2 (another hub uploading the exact same batch): must be DUPLICATE
+        store.receiveChunk("U2", 0, chunks[0]);
+        store.receiveChunk("U2", 1, chunks[1]);
+        assert.equal(store.finalise("U2", 2), "DUPLICATE");
+
+        // Scoring only runs on ACCEPTED batch -> every sheet scored once
+        const scored = new Map<string, number>();
+        for (const s of sheets) {
+          if (!scored.has(s.sheetId)) {
+            scored.set(s.sheetId, score(s.answers, key));
+          }
+        }
+        assert.equal(scored.size, sheets.length);
+      }
+    ),
+    { numRuns: 150 }
   );
 });

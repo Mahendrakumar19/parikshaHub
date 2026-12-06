@@ -1,5 +1,6 @@
 import http from "node:http";
 
+const RESULTS_URL = process.env.RESULTS_URL ?? "http://localhost:3007";
 const SCORING_URL = process.env.SCORING_URL ?? "http://localhost:3006";
 const SCAN_HUB_SIM_URL = process.env.SCAN_HUB_SIM_URL ?? "http://localhost:3004";
 const CONCURRENCY = Number(process.env.LOAD_CONCURRENCY ?? 25);
@@ -34,9 +35,9 @@ async function seedPublishedResult(applicantId: string) {
     body: JSON.stringify({ publishAt: new Date(Date.now() - 1000).toISOString() }),
   });
 
-  // Wait until result is ready
+  // Wait until result is ready on read model
   for (let i = 0; i < 40; i++) {
-    const res = await fetch(`${SCORING_URL}/results/${applicantId}`);
+    const res = await fetch(`${RESULTS_URL}/results/${applicantId}`);
     if (res.status === 200) return;
     await new Promise(r => setTimeout(r, 150));
   }
@@ -72,7 +73,7 @@ async function main() {
   const applicantId = `LOAD-CAND-${Date.now()}`;
   await seedPublishedResult(applicantId);
 
-  const targetUrl = new URL(`${SCORING_URL}/results/${applicantId}`);
+  const targetUrl = new URL(`${RESULTS_URL}/results/${applicantId}`);
   const agent = new http.Agent({ keepAlive: true, maxSockets: CONCURRENCY });
 
   // Warmup
